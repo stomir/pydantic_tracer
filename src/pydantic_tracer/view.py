@@ -953,7 +953,8 @@ def _quote(text: str) -> str:
 def _content(content: Any) -> str:
     """Part content, whether it is text, a mix of text and media, or something structural."""
     if isinstance(content, str):
-        return _quote(content)
+        shown = _unembed(content)
+        return _json_block(shown) if shown is not content else _quote(content)
     if isinstance(content, list) and content and all(isinstance(item, (str, Mapping)) for item in content):
         blocks = []
         for item in content:
@@ -1002,7 +1003,26 @@ def _error_block(error: Mapping[str, Any]) -> str:
 
 
 def _json_block(value: Any) -> str:
-    return '' if value is None else f'<pre>{_highlight_json(_json(value))}</pre>'
+    shown = _unembed(value)
+    return '' if shown is None else f'<pre>{_highlight_json(_json(shown))}</pre>'
+
+
+def _unembed(value: Any) -> Any:
+    """A JSON document the record kept as a single string, read back as the document it is.
+
+    Providers transport tool arguments as one-line JSON inside a string field, so a trace often
+    holds `"{\\"code\\": \\"XA7Q2\\"}"` where the model meant an object. Parsing it back shows the
+    arguments, not their packaging. Only objects and arrays qualify: a string holding `5` is text
+    that happens to look like a number, and re-typing it would misreport what the record says.
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ('{', '['):
+            try:
+                return json.loads(text)
+            except ValueError:
+                return value  # a broken document is itself the evidence; show it verbatim
+    return value
 
 
 def _highlight_json(text: str) -> str:

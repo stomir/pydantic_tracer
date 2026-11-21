@@ -209,6 +209,32 @@ def test_json_is_painted_by_kind_not_just_dumped() -> None:
     assert '<span class="js">&quot;say \\&quot;hi\\&quot;&quot;</span>' in document
 
 
+def test_arguments_the_provider_sent_as_a_json_string_are_read_back_as_an_object() -> None:
+    record = {
+        'messages': [
+            {
+                'kind': 'response',
+                'parts': [
+                    {
+                        'part_kind': 'tool-call',
+                        'tool_name': 'lookup_booking',
+                        'tool_call_id': 'c1',
+                        'args': '{"code": "XA7Q2"}',
+                    },
+                    {'part_kind': 'tool-call', 'tool_name': 'squawk', 'tool_call_id': 'c2', 'args': 'XA7Q2'},
+                ],
+            }
+        ]
+    }
+    document = render_html(record)
+    feed = document.split('<section id="raw"', 1)[0]  # the raw record stays verbatim, escapes included
+
+    assert '<span class="jk">&quot;code&quot;</span>:' in feed  # the arguments, not their packaging
+    assert '\\&quot;' not in feed  # transport escapes are gone from the parsed one
+    assert 'XA7Q2' in feed
+    assert '&quot;XA7Q2&quot;' in feed  # the plain-text arg stays text, quotes and all
+
+
 def test_request_bars_fold_to_their_one_word_unless_you_open_them(tmp_path: Path) -> None:
     tracer = tracer_for(tmp_path)
     agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
