@@ -122,7 +122,9 @@ def test_a_part_the_viewer_does_not_know_shows_its_json() -> None:
 
     assert 'stream part' in document  # named for what it is called, not left anonymous
     assert 'unknown part' in document  # and marked as something the viewer does not know
-    assert '"delta": "hello"' in document.replace('&quot;', '"')
+    flat = document.replace('&quot;', '"')
+    assert '"delta"' in flat  # the payload survives, coloured but unharmed
+    assert '"hello"' in flat
 
 
 def test_media_in_the_history_is_shown_as_media(tmp_path: Path) -> None:
@@ -189,6 +191,22 @@ def test_a_call_left_awaiting_approval_shows_as_waiting_in_the_feed(tmp_path: Pa
 
     assert 'badge awaiting_approval' in feed  # the call is in the feed, marked as waiting on a person
     assert 'alice (u1)' not in feed  # and it shows no result, because nothing ran
+
+
+def test_json_is_painted_by_kind_not_just_dumped() -> None:
+    record = {
+        'messages': [],
+        'run': {'status': 'ok'},
+        'output': {'user_name': 'alice', 'attempts': 7, 'ok': True, 'missing': None, 'note': 'say "hi"'},
+    }
+    document = render_html(record)
+
+    assert '<span class="jk">&quot;user_name&quot;</span>:' in document  # keys carry their colour, colon outside
+    assert '<span class="js">&quot;alice&quot;</span>' in document
+    assert '<span class="jn">7</span>' in document
+    assert '<span class="jl">true</span>' in document and '<span class="jl">null</span>' in document
+    assert '&quot;say &quot;hi&quot;&quot;' not in document  # an inner quote stays inside its string's colour
+    assert '<span class="js">&quot;say \\&quot;hi\\&quot;&quot;</span>' in document
 
 
 def test_request_bars_fold_to_their_one_word_unless_you_open_them(tmp_path: Path) -> None:

@@ -32,18 +32,6 @@ __all__ = ['PageServer', 'main', 'render_html']
 
 _SECTIONS = (('timeline', 'Timeline'), ('setup', 'Instructions & tools'), ('raw', 'Raw record'))
 """Where the page can jump to."""
-_TONES = (
-    ('system', 'what the model was set up with'),
-    ('request', 'a request to the model, and what it answered'),
-    ('user', 'what the user sent'),
-    ('reasoning', 'the model thinking'),
-    ('call', 'a tool being called, with its result'),
-    ('return', 'a result with no call of its own to hang it on'),
-    ('answer', 'text the model wrote'),
-    ('part', 'a part the viewer does not recognise'),
-    ('finished', 'how the run ended'),
-)
-"""What each timeline colour means, spelled out once under the header."""
 
 _KIND_TITLES = {
     'system': 'system',
@@ -116,6 +104,10 @@ _PART_KEYS = (
 _BASE64 = re.compile('[A-Za-z0-9+/=]+')
 """What a data URI can be built from. Anything else is a note about content rather than content."""
 
+_JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|\btrue\b|\bfalse\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
+"""One piece of pretty-printed JSON per match: a quoted token (with its colon if it is a key),
+or one bare word. Only ever applied to text `json.dumps` produced, where the shapes are known."""
+
 _STYLE = """
 :root {
   color-scheme: light dark;
@@ -134,6 +126,10 @@ _STYLE = """
   --t-answer: #1a7f37;
   --t-part: #57606a;
   --t-finished: #1a7f37;
+  --j-key: #8250df;
+  --j-str: #9a4d00;
+  --j-num: #1a7f37;
+  --j-lit: #0550ae;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -142,6 +138,7 @@ _STYLE = """
     --t-system: #d29922; --t-request: #8b949e; --t-user: #79c0ff; --t-reasoning: #d2a8ff;
     --t-call: #f0883e; --t-return: #56d4dd; --t-answer: #4ac26b; --t-part: #8b949e;
     --t-finished: #4ac26b;
+    --j-key: #d2a8ff; --j-str: #f0883e; --j-num: #4ac26b; --j-lit: #79c0ff;
   }
 }
 * { box-sizing: border-box; }
@@ -172,18 +169,10 @@ ol.tl > li { border: 1px solid var(--line); border-left: 3px solid var(--tone, v
 .ev-finished { --tone: var(--t-finished); }
 .chip { display: inline-block; font-size: 11px; font-weight: 650; letter-spacing: .06em;
   text-transform: uppercase; color: var(--tone, var(--muted)); }
-.legend { display: flex; gap: 6px 14px; flex-wrap: wrap; margin: 14px 0 0; font-size: 12px; color: var(--muted); }
-.legend i { font-style: normal; }
-.legend i::before { content: '●'; margin-right: 5px; color: var(--tone, var(--muted)); }
-.l-system { --tone: var(--t-system); }
-.l-request { --tone: var(--t-request); }
-.l-user { --tone: var(--t-user); }
-.l-reasoning { --tone: var(--t-reasoning); }
-.l-call { --tone: var(--t-call); }
-.l-return { --tone: var(--t-return); }
-.l-answer { --tone: var(--t-answer); }
-.l-part { --tone: var(--t-part); }
-.l-finished { --tone: var(--t-finished); }
+pre .jk { color: var(--j-key); }
+pre .js { color: var(--j-str); }
+pre .jn { color: var(--j-num); }
+pre .jl { color: var(--j-lit); }
 .tooldef { border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; margin: 8px 0 0; }
 .tooldef summary b { color: CanvasText; font-size: 14px; }
 .head { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: baseline; font-size: 13px; color: var(--muted); }
@@ -400,7 +389,6 @@ def _masthead(record: Mapping[str, Any], run: Mapping[str, Any]) -> str:
     name = _text(agent.get('name')) or 'agent'
     conversation = _text(run.get('conversation_id'))
     links = ''.join(f'<a href="#{anchor}">{escape(title)}</a>' for anchor, title in _SECTIONS)
-    legend = ''.join(f'<i class="l-{tone}">{escape(what)}</i>' for tone, what in _TONES)
     stats = (
         _stat('duration', _seconds(run.get('duration_seconds')))
         + _stat('model requests', _count(run.get('model_request_count')))
@@ -418,8 +406,7 @@ def _masthead(record: Mapping[str, Any], run: Mapping[str, Any]) -> str:
         f'<span class="mono dim">{escape(_text(run.get("id")) or "no run id")}</span>'
         f'{conversation_html}</div>'
         f'<dl class="stats">{stats}</dl>'
-        f'<nav>{links}</nav>'
-        f'<div class="legend">{legend}</div></header>'
+        f'<nav>{links}</nav></header>'
     )
 
 
@@ -439,7 +426,7 @@ class _Event:
     """One line of the timeline, gathered before the lines are sorted into chronological order."""
 
     kind: str
-    """Decides its colour and its chip; every kind the page knows is in `_TONES`."""
+    """Its colour and its chip: one of the `ev-…` kinds the stylesheet knows."""
 
     order: int
     """Place in the record, the last tie-breaker when two events share a timestamp."""
@@ -1015,7 +1002,35 @@ def _error_block(error: Mapping[str, Any]) -> str:
 
 
 def _json_block(value: Any) -> str:
-    return '' if value is None else f'<pre>{escape(_json(value))}</pre>'
+    return '' if value is None else f'<pre>{_highlight_json(_json(value))}</pre>'
+
+
+def _highlight_json(text: str) -> str:
+    """Pretty JSON painted by piece: keys, string values, numbers, and the three bare words.
+
+    The text painted here is always produced by `json.dumps`, so its shapes are exactly the ones
+    `_JSON_TOKEN` knows; every span of text is escaped before it is wrapped, so the painting
+    cannot introduce anything the record did not already contain.
+    """
+    pieces: list[str] = []
+    position = 0
+    for match in _JSON_TOKEN.finditer(text):
+        pieces.append(escape(text[position : match.start()]))
+        if match[1]:
+            quoted = escape(match[1])
+            if match[2]:
+                pieces.append(f'<span class="jk">{quoted}</span>{escape(match[2])}')
+            else:
+                pieces.append(f'<span class="js">{quoted}</span>')
+        else:
+            token = escape(match[0])
+            if token in ('true', 'false', 'null'):
+                pieces.append(f'<span class="jl">{token}</span>')
+            else:
+                pieces.append(f'<span class="jn">{token}</span>')
+        position = match.end()
+    pieces.append(escape(text[position:]))
+    return ''.join(pieces)
 
 
 def _part_chip(part: Mapping[str, Any]) -> str:
