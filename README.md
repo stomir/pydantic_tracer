@@ -57,11 +57,13 @@ python examples/basic.py
 pydantic-tracer-view traces/support-01a1fe40-….json
 ```
 
-That turns one trace into one self-contained HTML page — the run and its prompt, instructions, and
-token counts across the top; then model requests, tool calls with their arguments and timings, tool
-definitions with their parameter schemas, anything the model had to redo, the output, and the whole
-conversation with reasoning, tool calls and tool returns in order. It serves the page on a free high
-port, opens it in a browser, and exits once the browser has taken the page.
+That turns one trace into one self-contained HTML page: a feed of everything that happened, in the
+order it happened, colour-coded by what each event is — the instructions and the tool list first,
+then the reasoning, answers, tool calls with their arguments and results, model requests with their
+token counts, anything the model had to redo, and how the run ended, over a header of totals and a
+colour legend. A tool call, its result and any refusal that came with it sit in one card, where the
+call happened. It serves the page on a free high port, opens it in a browser, and exits once the
+browser has taken the page.
 
 The page asks for nothing else — no script, no stylesheet, no second request — so it keeps working
 after the server is gone, and the same file can be mailed or archived. `render_html` is that page,

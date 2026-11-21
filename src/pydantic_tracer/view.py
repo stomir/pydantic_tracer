@@ -2,15 +2,18 @@
 
     pydantic-tracer-view traces/support-01a1fe….json
 
-The page is one self-contained HTML document — no scripts, no stylesheets, no requests of its own —
-so it still reads after the server stops, and the same file can be mailed or archived. The command
-serves it on a free high port, opens the browser, waits until the browser has taken the page, then
-shuts the server down and exits.
+The page is one chronological feed, colour-coded by what each event is: the instructions and the
+tool list the run started with, then the reasoning, answers, tool calls and results in the order
+they actually happened, and the raw record at the end. It is one self-contained HTML document — no
+scripts, no stylesheets, no requests of its own — so it still reads after the server stops, and the
+same file can be mailed or archived. The command serves it on a free high port, opens the browser,
+waits until the browser has taken the page, then shuts the server down and exits.
 """
 
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import re
 import sys
@@ -19,6 +22,7 @@ import time
 import webbrowser
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,18 +30,41 @@ from typing import Any
 
 __all__ = ['PageServer', 'main', 'render_html']
 
-_SECTIONS = (
-    ('run', 'Run'),
-    ('requests', 'Model requests'),
-    ('calls', 'Tool calls'),
-    ('tools', 'Definitions'),
-    ('rejected', 'Rejected'),
-    ('output', 'Output'),
-    ('conversation', 'Conversation'),
-    ('raw', 'Raw record'),
+_SECTIONS = (('timeline', 'Timeline'), ('setup', 'Instructions & tools'), ('raw', 'Raw record'))
+"""Where the page can jump to."""
+_TONES = (
+    ('system', 'what the model was set up with'),
+    ('request', 'a request to the model, and what it answered'),
+    ('user', 'what the user sent'),
+    ('reasoning', 'the model thinking'),
+    ('call', 'a tool being called, with its result'),
+    ('return', 'a result with no call of its own to hang it on'),
+    ('answer', 'text the model wrote'),
+    ('part', 'a part the viewer does not recognise'),
+    ('finished', 'how the run ended'),
 )
+"""What each timeline colour means, spelled out once under the header."""
 
-_TITLES = dict(_SECTIONS)
+_KIND_TITLES = {
+    'system': 'system',
+    'request': 'request',
+    'user': 'user',
+    'reasoning': 'reasoning',
+    'call': 'tool call',
+    'return': 'tool result',
+    'answer': 'answer',
+    'part': 'unknown part',
+    'finished': 'finished',
+}
+"""The label on each event. The kind must be said out loud, or the colours cannot be read."""
+
+_PART_KINDS = {
+    'thinking': 'reasoning',
+    'text': 'answer',
+    'user-prompt': 'user',
+    'retry-prompt': 'user',
+}
+"""Which colour a message part of each kind earns; anything else is shown as an unknown part."""
 
 _LABELS = {
     'ok': 'ok',
@@ -51,13 +78,6 @@ _LABELS = {
     'skipped': 'skipped',
     'retry': 'retried by the tool',
     'retried': 'retried',
-}
-
-_PART_TITLES = {
-    'thinking': 'reasoning',
-    'user-prompt': 'user',
-    'retry-prompt': 'retry prompt sent back to the model',
-    'text': 'text',
 }
 
 _TOOL_KEYS = ('name', 'description', 'kind', 'parameters_json_schema')
@@ -105,10 +125,24 @@ _STYLE = """
   --ok: #1a7f37;
   --bad: #b3261e;
   --warn: #9a6700;
+  --t-system: #9a6700;
+  --t-request: #57606a;
+  --t-user: #1f6feb;
+  --t-reasoning: #8250df;
+  --t-call: #bc4c00;
+  --t-return: #0b7285;
+  --t-answer: #1a7f37;
+  --t-part: #57606a;
+  --t-finished: #1a7f37;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --muted: #9ca3af; --ok: #4ac26b; --bad: #f2544d; --warn: #d9a441; }
+  :root {
+    --muted: #9ca3af; --ok: #4ac26b; --bad: #f2544d; --warn: #d9a441;
+    --t-system: #d29922; --t-request: #8b949e; --t-user: #79c0ff; --t-reasoning: #d2a8ff;
+    --t-call: #f0883e; --t-return: #56d4dd; --t-answer: #4ac26b; --t-part: #8b949e;
+    --t-finished: #4ac26b;
+  }
 }
 * { box-sizing: border-box; }
 body { margin: 0; font: 15px/1.55 system-ui, -apple-system, Segoe UI, sans-serif;
@@ -124,8 +158,33 @@ dl.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 
 dl.stats > div { border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; }
 dt { font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); }
 dd { margin: 2px 0 0; font-variant-numeric: tabular-nums; }
-.card, .part { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 0 0 10px; }
-.part { border-left-width: 3px; }
+ol.tl { list-style: none; margin: 24px 0 0; padding: 0; }
+ol.tl > li { border: 1px solid var(--line); border-left: 3px solid var(--tone, var(--muted));
+  border-radius: 12px; padding: 12px 14px; margin: 0 0 10px; }
+.ev-system { --tone: var(--t-system); }
+.ev-request { --tone: var(--t-request); }
+.ev-user { --tone: var(--t-user); }
+.ev-reasoning { --tone: var(--t-reasoning); }
+.ev-call { --tone: var(--t-call); }
+.ev-return { --tone: var(--t-return); }
+.ev-answer { --tone: var(--t-answer); }
+.ev-part { --tone: var(--t-part); }
+.ev-finished { --tone: var(--t-finished); }
+.chip { display: inline-block; font-size: 11px; font-weight: 650; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--tone, var(--muted)); }
+.legend { display: flex; gap: 6px 14px; flex-wrap: wrap; margin: 14px 0 0; font-size: 12px; color: var(--muted); }
+.legend i { font-style: normal; }
+.legend i::before { content: '●'; margin-right: 5px; color: var(--tone, var(--muted)); }
+.l-system { --tone: var(--t-system); }
+.l-request { --tone: var(--t-request); }
+.l-user { --tone: var(--t-user); }
+.l-reasoning { --tone: var(--t-reasoning); }
+.l-call { --tone: var(--t-call); }
+.l-return { --tone: var(--t-return); }
+.l-answer { --tone: var(--t-answer); }
+.l-part { --tone: var(--t-part); }
+.l-finished { --tone: var(--t-finished); }
+.tooldef { border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; margin: 8px 0 0; }
 .head { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: baseline; font-size: 13px; color: var(--muted); }
 .head b { color: CanvasText; font-size: 14px; }
 .head .sp { flex: 1; }
@@ -143,7 +202,7 @@ blockquote { margin: 10px 0 0; padding: 0 0 0 12px; border-left: 3px solid var(-
 img.media { max-width: 320px; max-height: 240px; display: block; margin: 10px 0 0;
   border: 1px solid var(--line); border-radius: 10px; }
 summary { cursor: pointer; font-size: 13px; color: var(--muted); }
-.note { border-left: 3px solid var(--warn); background: var(--wash); padding: 10px 12px; margin: 10px 0 0;
+.note { border-left: 3px solid var(--bad); background: var(--wash); padding: 10px 12px; margin: 10px 0 0;
   border-radius: 0 10px 10px 0; }
 """
 
@@ -164,16 +223,11 @@ def render_html(record: Mapping[str, Any] | list[Any]) -> str:
     if isinstance(record, list):  # a bare message history, e.g. from `all_messages_json`
         record = {'messages': record}
     run = _mapping(record.get('run'))
+    raw = _details('the record exactly as saved', _json_block(record))
     body = [
         _masthead(record, run),
-        _section('run', _run_body(record, run)),
-        _section('requests', _requests_body(record)),
-        _section('calls', _calls_body(record)),
-        _section('tools', _tools_body(record)),
-        _section('rejected', _rejected_body(record)),
-        _section('output', _output_body(record)),
-        _section('conversation', ''.join(_message(message) for message in _list(record.get('messages')))),
-        _section('raw', _details('the record exactly as saved', _json_block(record))),
+        _timeline(record),
+        f'<section id="raw"><h2>Raw record</h2>{raw}</section>' if raw else '',
     ]
 
     return (
@@ -343,8 +397,9 @@ def _masthead(record: Mapping[str, Any], run: Mapping[str, Any]) -> str:
     usage = _mapping(record.get('usage'))
     status = _text(run.get('status')) or 'unknown'
     name = _text(agent.get('name')) or 'agent'
-    prompt = _content(run.get('prompt')) or '<blockquote>no prompt recorded</blockquote>'
+    conversation = _text(run.get('conversation_id'))
     links = ''.join(f'<a href="#{anchor}">{escape(title)}</a>' for anchor, title in _SECTIONS)
+    legend = ''.join(f'<i class="l-{tone}">{escape(what)}</i>' for tone, what in _TONES)
     stats = (
         _stat('duration', _seconds(run.get('duration_seconds')))
         + _stat('model requests', _count(run.get('model_request_count')))
@@ -354,161 +409,493 @@ def _masthead(record: Mapping[str, Any], run: Mapping[str, Any]) -> str:
         + _stat('tokens out', _count(usage.get('output_tokens')))
     )
     badge = _label_or(status)
+    conversation_html = f'<span class="mono dim">{escape(conversation)}</span>' if conversation else ''
     return (
         '<header>'
         f'<h1>{escape(name)}<span class="dim"> · {escape(_model_of(record))}</span></h1>'
         f'<div class="row"><span class="badge {escape(status)}">{escape(badge)}</span>'
-        f'<span class="mono dim">{escape(_text(run.get("id")) or "no run id")}</span></div>'
-        f'{prompt}'
+        f'<span class="mono dim">{escape(_text(run.get("id")) or "no run id")}</span>'
+        f'{conversation_html}</div>'
         f'<dl class="stats">{stats}</dl>'
-        f'<nav>{links}</nav></header>'
+        f'<nav>{links}</nav>'
+        f'<div class="legend">{legend}</div></header>'
     )
 
 
-def _run_body(record: Mapping[str, Any], run: Mapping[str, Any]) -> str:
-    models = _mapping(record.get('models'))
-    requested = ', '.join(_text(item) for item in _list(models.get('requested')))
-    responded = ', '.join(_text(item) for item in _list(models.get('responded')))
-    messages = f'{_count(run.get("message_count"))} total, {_count(run.get("new_message_count"))} from this run'
-    instructions = _text(run.get('instructions'))
-    facts = [
-        _fact('started', _row(_stamp(run.get('started_at')))),
-        _fact('finished', _row(_stamp(run.get('finished_at')))),
-        _fact('conversation', _row(_text(run.get('conversation_id')))),
-        _fact('models requested', _row(requested)),
-        _fact('models answered', _row(responded)),
-        _fact('messages', _row(messages)),
-        _fact('instructions', _quote(instructions)),
-        _fact('run error', _error_block(_mapping(record.get('error')))),
+# --- The timeline ---
+
+
+def _timeline(record: Mapping[str, Any]) -> str:
+    """The record as one feed of events, in the order they happened, coloured by what they are."""
+    events = _gather_events(record)
+    if not events:
+        return '<p class="dim">This trace holds nothing the viewer can place in time.</p>'
+    return f'<ol class="tl" id="timeline">{"".join(_event_item(event) for event in events)}</ol>'
+
+
+@dataclass
+class _Event:
+    """One line of the timeline, gathered before the lines are sorted into chronological order."""
+
+    kind: str
+    """Decides its colour and its chip; every kind the page knows is in `_TONES`."""
+
+    order: int
+    """Place in the record, the last tie-breaker when two events share a timestamp."""
+
+    when: datetime | None = None
+    """When it happened, parsed for sorting. `None` sorts it before anything timed."""
+
+    phase: int = 3
+    """Breaks equal timestamps the way a reader expects: a prompt before the request carrying it,
+    a request before what that request answered."""
+
+    title: str = ''
+    meta: tuple[str, ...] = ()
+    body: str = ''
+    badge: str = ''
+    at: str = ''
+    """Timestamp text shown to the reader, kept apart from the parsed `when` used for sorting."""
+    anchor: str = ''
+
+
+def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
+    """Every event a trace describes, merged and sorted.
+
+    The chronology only reads well if each answer sits where it happened, so this walks the record
+    once, merging what belongs together before laying anything out: a tool call, its execution and
+    its return become one event placed at the call; a rejection rides on the call it rejected; a
+    return with no call to answer stands alone; instructions appear when they change.
+    """
+    run = _mapping(record.get('run'))
+    messages = [_mapping(message) for message in _list(record.get('messages'))]
+    requests = [_mapping(request) for request in _list(record.get('model_requests'))]
+    counter = itertools.count()
+
+    # Execution records, returns and rejections, each keyed by the call it belongs to. The walk
+    # claims them as it shows a call, so every fact is shown once, on the event that explains it.
+    entries: dict[str, Mapping[str, Any]] = {}
+    anonymous: list[Mapping[str, Any]] = []
+    for raw_call in _list(record.get('tool_calls')):
+        call = _mapping(raw_call)
+        if call_id := _text(call.get('tool_call_id')):
+            entries.setdefault(call_id, call)
+        else:
+            anonymous.append(call)
+    returns: dict[str, Mapping[str, Any]] = {}
+    for message in messages:
+        for raw_part in _list(message.get('parts')):
+            part = _mapping(raw_part)
+            if _text(part.get('part_kind')) == 'tool-return' and (call_id := _text(part.get('tool_call_id'))):
+                returns.setdefault(call_id, part)
+    rejections: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+    for key, what in (('tool_validation_errors', 'tool call'), ('output_validation_errors', 'answer')):
+        for raw_item in _list(record.get(key)):
+            item = _mapping(raw_item)
+            if call_id := _text(item.get('tool_call_id')):
+                rejections.setdefault(call_id, []).append((what, item))
+
+    events: list[_Event] = []
+    answered: set[str] = set()
+    step_times: dict[str, datetime | None] = {}
+
+    carry: datetime | None = None
+    for request in requests:
+        when = _when(request.get('started_at')) or carry
+        carry = when
+        step_times.setdefault(_text(request.get('step')), when)
+        events.append(_request_event(request, when, next(counter)))
+
+    instructions = _text(run.get('instructions')) or next(
+        (text for message in messages if (text := _text(message.get('instructions')))), ''
+    )
+    shown_instructions = instructions
+    carry = _when(run.get('started_at'))
+    for message in messages:
+        when = _when(message.get('timestamp')) or carry
+        carry = when
+        stamp = _text(message.get('timestamp'))
+
+        message_instructions = _text(message.get('instructions'))
+        if message_instructions and message_instructions != shown_instructions:
+            events.append(
+                _Event(
+                    'system',
+                    next(counter),
+                    when=when,
+                    at=stamp,
+                    phase=1,
+                    title='instructions changed',
+                    body=_quote(message_instructions),
+                )
+            )
+            shown_instructions = message_instructions
+
+        if not requests and _text(message.get('kind')) == 'response':
+            events.append(_answered_event(message, when, stamp, next(counter)))
+
+        part_events: list[_Event] = []
+        parts_carry = when
+        for raw_part in _list(message.get('parts')):
+            part = _mapping(raw_part)
+            part_when = _when(part.get('timestamp')) or parts_carry
+            parts_carry = part_when
+            event = _part_event(
+                part,
+                part_when,
+                _text(part.get('timestamp')) or stamp,
+                next(counter),
+                entries,
+                returns,
+                answered,
+                rejections,
+            )
+            if event is not None:
+                part_events.append(event)
+
+        extras = _left(message, _MESSAGE_KEYS)
+        if extras:
+            details = _details('other message fields', _json_block(extras))
+            if part_events:
+                part_events[0].body = details + part_events[0].body
+            else:
+                part_events.append(_Event('part', next(counter), when=when, at=stamp, body=details))
+        events.extend(part_events)
+
+    for call_id in sorted(rejections):  # rejections whose call is not in this history
+        step_time = step_times.get(_text(rejections[call_id][0][1].get('step')))
+        for what, item in rejections[call_id]:
+            events.append(_rejection_event(what, item, step_time, next(counter)))
+    for call_id in sorted(entries):  # calls the history has no part for: parked, or trimmed away
+        entry = entries[call_id]
+        events.append(_parked_event(call_id, entry, step_times.get(_text(entry.get('step'))), next(counter)))
+    for entry in anonymous:
+        events.append(_parked_event('', entry, step_times.get(_text(entry.get('step'))), next(counter)))
+
+    opening = _opening_body(record, run, messages, instructions)
+    if opening:
+        known = [event.when for event in events if event.when is not None]
+        earliest = _when(run.get('started_at')) or (min(known) if known else None)
+        events.append(
+            _Event(
+                'system',
+                next(counter),
+                when=earliest,
+                at=_text(run.get('started_at')),
+                phase=0,
+                anchor='setup',
+                title='instructions & tools',
+                body=opening,
+            )
+        )
+
+    if 'run' in record:
+        known = [event.when for event in events if event.when is not None]
+        events.append(_finish_event(record, run, max(known, default=None), next(counter)))
+
+    events.sort(key=lambda event: (event.when or _EPOCH, event.phase, event.order))
+    return events
+
+
+def _request_event(request: Mapping[str, Any], when: datetime | None, order: int) -> _Event:
+    """One round trip to the inference server: what was offered to the model, and what came back."""
+    visibility = _mapping(request.get('tools'))
+    shown = ', '.join(f'{name}={_text(state)}' for name, state in visibility.items())
+    native = ', '.join(_text(item) for item in _list(request.get('native_tools')))
+    answered = _text(request.get('response_model_name'))
+    parts = ', '.join(_part_chip(part) for part in _list(request.get('response_parts')))
+    attempt = _text(request.get('attempt'))
+    lines = [
+        f'tools {shown or "none"}',
+        f'native tools {native or "none"}',
+        f'output mode {_text(request.get("output_mode")) or "unknown"}',
     ]
-    return ''.join(fact for fact in facts if fact)
+    if 'streaming' in request:
+        lines.append(f'streaming {_yes(request.get("streaming"))}')
+    meta = (
+        f'step {_text(request.get("step"))}',
+        f'attempt {attempt}' if attempt and attempt != '1' else '',
+        f'answered by {answered}' if answered else '',
+        _usage_line(request.get('usage')),
+    )
+    body = (
+        _row(' · '.join(lines))
+        + _row(f'answered with: {parts or "nothing"}')
+        + _error_block(_mapping(request.get('error')))
+    )
+    return _Event(
+        'request',
+        order,
+        when=when,
+        at=_text(request.get('started_at')),
+        phase=2,
+        title=_text(request.get('model_id')) or 'model request',
+        meta=tuple(item for item in meta if item),
+        body=body,
+    )
 
 
-def _requests_body(record: Mapping[str, Any]) -> str:
-    cards = []
-    for raw in _list(record.get('model_requests')):
-        request = _mapping(raw)
-        tools = _mapping(request.get('tools'))
-        visibility = ', '.join(f'{name}={_text(state)}' for name, state in tools.items())
-        native = ', '.join(_text(item) for item in _list(request.get('native_tools')))
-        answered = _text(request.get('response_model_name'))
-        parts = ', '.join(_part_chip(part) for part in _list(request.get('response_parts')))
-        meta = [f'step {_text(request.get("step"))}', f'attempt {_text(request.get("attempt"))}']
-        rows = [
-            f'answered by {answered}' if answered else '',
-            f'streaming {_yes(request.get("streaming"))} · output mode {_text(request.get("output_mode"))}',
-            f'tools {visibility or "none"} · native tools {native or "none"}',
-            _usage_line(request.get('usage')),
-            f'answered with: {parts}' if parts else 'answered with nothing',
-        ]
-        body = ''.join(_row(row) for row in rows) + _error_block(_mapping(request.get('error')))
-        cards.append(_card(_text(request.get('model_id')) or 'model request', meta, body))
-    return ''.join(cards)
+def _answered_event(message: Mapping[str, Any], when: datetime | None, stamp: str, order: int) -> _Event:
+    """A model's answer, for a history that carries no request records to hang the metadata on."""
+    state = _text(message.get('state'))
+    reason = _text(message.get('finish_reason'))
+    meta = (_usage_line(message.get('usage')), f'finished {reason}' if reason else '')
+    return _Event(
+        'request',
+        order,
+        when=when,
+        at=stamp,
+        phase=2,
+        title=_text(message.get('model_name')) or 'model response',
+        meta=tuple(item for item in meta if item),
+        badge=state if state and state != 'complete' else '',
+    )
 
 
-def _calls_body(record: Mapping[str, Any]) -> str:
-    cards = []
-    for raw in _list(record.get('tool_calls')):
-        call = _mapping(raw)
-        status = _text(call.get('status')) or 'unknown'
-        meta = [
-            f'step {_text(call.get("step"))}',
-            f'id {_text(call.get("tool_call_id"))}',
-            _seconds(call.get('duration_seconds')),
-        ]
-        returned = _label('returned', _json_block(call.get('result'))) if 'result' in call else ''
-        body = _label('arguments', _json_block(call.get('args'))) + returned + _error_block(_mapping(call.get('error')))
-        cards.append(_card(_text(call.get('tool_name')) or 'tool call', meta, body, badge=status))
-    return ''.join(cards)
+def _part_event(
+    part: Mapping[str, Any],
+    when: datetime | None,
+    at: str,
+    order: int,
+    entries: dict[str, Mapping[str, Any]],
+    returns: Mapping[str, Mapping[str, Any]],
+    answered: set[str],
+    rejections: dict[str, list[tuple[str, Mapping[str, Any]]]],
+) -> _Event | None:
+    """One message part as a timeline event, or `None` when another event already shows it."""
+    kind = _text(part.get('part_kind')) or 'part'
+    call_id = _text(part.get('tool_call_id'))
+    other = _left(part, _PART_KEYS)
+    json_details = _details('part json', _json_block(other)) if other else ''
+
+    if kind == 'tool-call':
+        entry = entries.pop(call_id, None) if call_id else None
+        notes = rejections.pop(call_id, []) if call_id else []
+        return_part = returns.get(call_id) if call_id else None
+        if return_part is not None:
+            answered.add(call_id)
+        return _call_event(part, entry, return_part, notes, when, at, order)
+
+    if kind == 'tool-return':
+        if call_id and call_id in answered:
+            return None  # the call it answers already shows this result
+        outcome = _text(part.get('outcome'))
+        return _Event(
+            'return',
+            order,
+            when=when,
+            at=at,
+            phase=1,
+            title=f'from {_text(part.get("tool_name")) or "a tool"}',
+            badge=outcome if outcome and outcome != 'success' else '',
+            body=_content(part.get('content')) + _retry_note(_mapping(part.get('retry'))) + json_details,
+        )
+
+    if kind in _PART_KINDS:
+        tone = _PART_KINDS[kind]
+        title = 'retry prompt sent back to the model' if kind == 'retry-prompt' else ''
+    else:
+        tone, title = 'part', kind.replace('-', ' ')
+    return _Event(
+        tone,
+        order,
+        when=when,
+        at=at,
+        phase=1 if tone == 'user' else 3,
+        title=title,
+        body=_content(part.get('content')) + json_details,
+    )
+
+
+def _call_event(
+    part: Mapping[str, Any],
+    entry: Mapping[str, Any] | None,
+    return_part: Mapping[str, Any] | None,
+    notes: list[tuple[str, Mapping[str, Any]]],
+    when: datetime | None,
+    at: str,
+    order: int,
+) -> _Event:
+    """A tool call with everything that belongs to it: what the model sent that was refused, how
+    the run executed the call, and what came back."""
+    call_id = _text(part.get('tool_call_id'))
+    outcome = _text(return_part.get('outcome')) if return_part else ''
+    status = _text(entry.get('status')) if entry else ''
+    body = _label('arguments', _json_block(part.get('args')))
+
+    failures: set[tuple[str, str]] = set()
+    for what, item in notes:
+        error = _mapping(item.get('error'))
+        failures.add((_text(error.get('type')), _text(error.get('message'))))
+        mode = _text(item.get('mode'))
+        head = f'rejected {what}' + (f' · output mode {mode}' if mode else '')
+        body += (
+            f'<div class="note"><b>{escape(head)}</b></div>'
+            + _label('what the model sent', _json_block(item.get('args', item.get('output'))))
+            + _error_block(error)
+        )
+
+    error = _mapping(entry.get('error')) if entry else {}
+    if error and (_text(error.get('type')), _text(error.get('message'))) not in failures:
+        body += _error_block(error)
+
+    retry_note = _retry_note(_mapping(return_part.get('retry'))) if return_part else ''
+    if outcome == 'retried' and notes:
+        body += retry_note  # the rejection above already shows what came back, and why
+    elif return_part is not None:
+        body += _label('returned', _content(return_part.get('content')) + retry_note)
+    elif entry is not None and 'result' in entry:
+        body += _label('returned', _json_block(entry.get('result')))
+
+    if status:
+        badge = status
+    elif notes or outcome == 'retried':
+        badge = 'retried'
+    elif outcome and outcome != 'success':
+        badge = outcome
+    else:
+        badge = ''
+
+    meta = [
+        f'id {call_id}' if call_id else '',
+        f'step {_text(entry.get("step"))}' if entry else '',
+        _seconds(entry.get('duration_seconds')) if entry else '',
+    ]
+    return _Event(
+        'call',
+        order,
+        when=when,
+        at=at,
+        phase=3,
+        title=_text(part.get('tool_name')) or 'a tool',
+        meta=tuple(item for item in meta if item),
+        body=body,
+        badge=badge,
+    )
+
+
+def _rejection_event(what: str, item: Mapping[str, Any], when: datetime | None, order: int) -> _Event:
+    """A call or answer the model had to send again, with no call in the history to attach it to."""
+    mode = _text(item.get('mode'))
+    meta = (
+        f'step {_text(item.get("step"))}' if item.get('step') is not None else '',
+        _text(item.get('tool_name')),
+        f'output mode {mode}' if mode else '',
+        f'id {_text(item.get("tool_call_id"))}' if item.get('tool_call_id') else '',
+    )
+    body = _label('what the model sent', _json_block(item.get('args', item.get('output'))))
+    return _Event(
+        'call',
+        order,
+        when=when,
+        phase=3,
+        badge='retried',
+        title=f'rejected {what}',
+        meta=tuple(field for field in meta if field),
+        body=body + _error_block(_mapping(item.get('error'))),
+    )
+
+
+def _parked_event(call_id: str, entry: Mapping[str, Any], when: datetime | None, order: int) -> _Event:
+    """A tool call the run recorded but the history never shows: awaiting approval, deferred, or
+    left out of a trimmed history."""
+    body = _label('arguments', _json_block(entry.get('args')))
+    if 'result' in entry:
+        body += _label('returned', _json_block(entry.get('result')))
+    body += _error_block(_mapping(entry.get('error')))
+    meta = (
+        f'id {call_id}' if call_id else '',
+        f'step {_text(entry.get("step"))}' if entry.get('step') is not None else '',
+        _seconds(entry.get('duration_seconds')),
+    )
+    return _Event(
+        'call',
+        order,
+        when=_when(entry.get('started_at')) or when,
+        at=_text(entry.get('started_at')),
+        phase=3,
+        title=_text(entry.get('tool_name')) or 'a tool call',
+        meta=tuple(field for field in meta if field),
+        badge=_text(entry.get('status')) or 'unknown',
+        body=body,
+    )
+
+
+def _opening_body(
+    record: Mapping[str, Any], run: Mapping[str, Any], messages: list[Mapping[str, Any]], instructions: str
+) -> str:
+    """What the model was set up with before anything happened: its instructions, the tools on
+    offer, and the shape its final answer had to fit."""
+    body = _label('instructions', _quote(instructions))
+    definitions = _tools_body(record)
+    if definitions:
+        body += _label('the tools on offer', definitions)
+    for request in _list(record.get('model_requests')):
+        output_object = _mapping(request).get('output_object')
+        if output_object is not None:
+            body += _details('the shape the final answer had to fit', _json_block(output_object))
+            break
+    user_seen = any(
+        _text(_mapping(part).get('part_kind')) == 'user-prompt'
+        for message in messages
+        for part in _list(message.get('parts'))
+    )
+    if not user_seen:
+        body += _label('prompt', _content(run.get('prompt')))
+    return body
+
+
+def _finish_event(record: Mapping[str, Any], run: Mapping[str, Any], latest: datetime | None, order: int) -> _Event:
+    """How the run ended: its status, the parts the history holds, the final output, any error."""
+    status = _text(run.get('status')) or 'unknown'
+    summary = _mapping(record.get('part_summary'))
+    chips = ', '.join(
+        f'{_count(_mapping(counts).get("count"))} {kind.replace("-", " ")}' for kind, counts in summary.items()
+    )
+    output = record.get('output')
+    body = _label('final output', _quote(output) if isinstance(output, str) else _json_block(output))
+    body += _error_block(_mapping(record.get('error')))
+    return _Event(
+        'finished',
+        order,
+        when=_when(run.get('finished_at')) or _when(run.get('started_at')) or latest,
+        at=_text(run.get('finished_at')),
+        phase=9,
+        badge=status,
+        meta=(f'parts: {chips}' if chips else '',),
+        body=body,
+    )
+
+
+def _event_item(event: _Event) -> str:
+    """One timeline event as one line of the feed: its colour chip, what it is, and what it carries."""
+    head = [f'<span class="chip">{escape(_KIND_TITLES.get(event.kind, event.kind))}</span>']
+    if event.title:
+        head.append(f'<b>{escape(event.title)}</b>')
+    if event.badge:
+        head.append(f'<span class="badge {escape(event.badge)}">{escape(_label_or(event.badge))}</span>')
+    head.extend(escape(item) for item in event.meta if item)
+    if event.at:
+        head.append(f'<span class="mono dim">{escape(_stamp(event.at))}</span>')
+    anchor = f' id="{event.anchor}"' if event.anchor else ''
+    return f'<li class="ev ev-{escape(event.kind)}"{anchor}><div class="head">{" ".join(head)}</div>{event.body}</li>'
 
 
 def _tools_body(record: Mapping[str, Any]) -> str:
-    cards = []
+    """Each tool definition: what it is for, what it takes, and which steps could call it."""
+    blocks = []
     for raw in _list(record.get('tools')):
         tool = _mapping(raw)
         other = _left(tool, _TOOL_KEYS)
+        head = [f'<b>{escape(_text(tool.get("name")) or "tool")}</b>']
+        head += [escape(item) for item in (_text(tool.get('kind')), _steps(tool.get('seen_steps'))) if item]
         body = (
             _quote(_text(tool.get('description')))
             + _label('parameters', _json_block(tool.get('parameters_json_schema')))
             + (_details('other definition fields', _json_block(other)) if other else '')
         )
-        cards.append(
-            _card(_text(tool.get('name')) or 'tool', [_text(tool.get('kind')), _steps(tool.get('seen_steps'))], body)
-        )
-    return ''.join(cards)
-
-
-def _rejected_body(record: Mapping[str, Any]) -> str:
-    cards = []
-    for key, what in (('tool_validation_errors', 'tool call'), ('output_validation_errors', 'answer')):
-        for raw in _list(record.get(key)):
-            item = _mapping(raw)
-            mode = _text(item.get('mode'))
-            cards.append(
-                _card(
-                    f'rejected {what}',
-                    [
-                        f'step {_text(item.get("step"))}',
-                        _text(item.get('tool_name')),
-                        mode and f'output mode {mode}',
-                        f'id {_text(item.get("tool_call_id"))}',
-                    ],
-                    _label('what the model sent', _json_block(item.get('args', item.get('output'))))
-                    + _error_block(_mapping(item.get('error'))),
-                    badge='retried',
-                )
-            )
-    return ''.join(cards)
-
-
-def _output_body(record: Mapping[str, Any]) -> str:
-    summary = _mapping(record.get('part_summary'))
-    chips = ''.join(
-        f'<span class="badge">{_count(_mapping(counts).get("count"))} {escape(kind)}</span>'
-        for kind, counts in summary.items()
-    )
-    parts = f'<div class="head">parts in the history {chips}</div>' if chips else ''
-    return _label('output', _json_block(record.get('output'))) + _error_block(_mapping(record.get('error'))) + parts
-
-
-def _message(raw: Mapping[str, Any]) -> str:
-    message = _mapping(raw)
-    kind = _text(message.get('kind')) or 'message'
-    state = _text(message.get('state'))
-    reason = _text(message.get('finish_reason'))
-    other = _left(message, _MESSAGE_KEYS)
-    meta = [
-        f'{kind} message',
-        _stamp(message.get('timestamp')),
-        _text(message.get('model_name')),
-        _usage_line(message.get('usage')),
-        f'finished {reason}' if reason else '',
-    ]
-    body = _quote(_text(message.get('instructions')))
-    body += ''.join(_part(part) for part in _list(message.get('parts')))
-    if other:
-        body += _details('other message fields', _json_block(other))
-    return _card('', meta, body, badge=state if state and state != 'complete' else '')
-
-
-def _part(raw: Mapping[str, Any]) -> str:
-    """One message part, shown the way it was meant to be read, with its JSON underneath."""
-    part = _mapping(raw)
-    kind = _text(part.get('part_kind')) or 'part'
-    other = _left(part, _PART_KEYS)
-    call_id = f'id {_text(part.get("tool_call_id"))}'
-    if kind == 'tool-call':
-        head = [f'calls {_text(part.get("tool_name")) or "a tool"}', call_id]
-        body = _label('arguments', _json_block(part.get('args')))
-    elif kind == 'tool-return':
-        outcome = _text(part.get('outcome'))
-        head = [f'returns from {_text(part.get("tool_name")) or "a tool"}', _label_or(outcome), call_id]
-        body = _content(part.get('content')) + _retry_note(_mapping(part.get('retry')))
-    else:
-        head = [_PART_TITLES.get(kind, kind.replace('-', ' '))]
-        body = _content(part.get('content'))
-    json_details = _details('part json', _json_block(other)) if other else ''
-    return _card('', head, body + json_details, wide=False)
+        blocks.append(f'<div class="tooldef"><div class="head">{" ".join(head)}</div>{body}</div>')
+    return ''.join(blocks)
 
 
 def _retry_note(retry: Mapping[str, Any]) -> str:
@@ -523,31 +910,12 @@ def _retry_note(retry: Mapping[str, Any]) -> str:
 # --- Page pieces ---
 
 
-def _section(anchor: str, body: str) -> str:
-    return f'<section id="{anchor}"><h2>{escape(_TITLES[anchor])}</h2>{body}</section>' if body else ''
-
-
-def _card(title: str, meta: Iterable[str], body: str, *, badge: str = '', wide: bool = True) -> str:
-    """A bordered block: a title, the metadata that describes it, then whatever it carries."""
-    head = [f'<b>{escape(title)}</b>'] if title else []
-    if badge:
-        head.append(f'<span class="badge {escape(badge)}">{escape(_label_or(badge))}</span>')
-    head += [escape(item) for item in meta if item]
-    head_html = f'<div class="head">{" ".join(head)}</div>' if head else ''
-    css = 'card' if wide else 'part'
-    return f'<div class="{css}">{head_html}{body}</div>'
-
-
 def _details(summary: str, body: str) -> str:
     return f'<details><summary>{escape(summary)}</summary>{body}</details>' if body else ''
 
 
 def _label(label: str, body: str) -> str:
     return f'<div class="head">{escape(label)}</div>{body}' if body else ''
-
-
-def _fact(label: str, body: str) -> str:
-    return f'<div class="head"><b>{escape(label)}</b></div>{body}' if body else ''
 
 
 def _stat(label: str, value: str) -> str:
@@ -708,6 +1076,27 @@ def _seconds(value: Any) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return _text(value)
     return f'{value:.3f} s'
+
+
+def _when(value: Any) -> datetime | None:
+    """A timestamp as something sortable: parsed, assumed UTC when it carries no offset, and
+    `None` when it is not a timestamp at all — a trace from elsewhere may hold anything."""
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = _text(value)
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+_EPOCH = datetime.min.replace(tzinfo=UTC)
+"""Where an event with no usable timestamp lands: before everything timed, ordered among its
+equals by phase and then by place in the record, which is the best chronology such a record has."""
 
 
 def _stamp(value: Any) -> str:

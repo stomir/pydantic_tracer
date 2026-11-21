@@ -13,13 +13,16 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-from pydantic_ai import Agent
+from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.messages import BinaryContent, ToolCallPart
 from test_trace_logger import (
     AGENT_NAME,
     ANSWER,
+    BAD_ANSWER,
     CALL_TOOL,
+    GOOD_ANSWER,
     REASONING,
+    Answer,
     agent_with_tool,
     explode,
     scripted,
@@ -74,13 +77,20 @@ def test_the_page_shows_the_conversation_in_order(tmp_path: Path) -> None:
     assert 'You are helpful.' in document
     assert 'Look up a user by id.' in document  # the tool's own description, not just its name
     assert 'user_id' in document  # and the parameters it takes
+    assert 'alice (u1)' in document  # a result, shown on the call that produced it
 
-    for anchor in ('run', 'requests', 'calls', 'tools', 'output', 'conversation', 'raw'):
+    for anchor in ('timeline', 'setup', 'raw'):
         assert f'id="{anchor}"' in document
-    assert 'id="rejected"' not in document  # nothing was rejected, so there is no such section
+    assert 'rejected' not in document.split('<section id="raw"', 1)[0]  # nothing was refused
 
-    conversation = document.split('id="conversation"', 1)[1]
-    order = [conversation.find(text) for text in (REASONING, 'get_user', 'alice (u1)', 'done: alice')]
+    timeline = document.split('id="timeline"', 1)[1]
+    reasoning = timeline.find(REASONING)
+    order = [
+        reasoning,
+        timeline.find('<b>get_user</b>', reasoning),  # first call mention after the thinking
+        timeline.find('alice (u1)'),
+        timeline.find('done: alice'),
+    ]
     assert -1 not in order, order
     assert order == sorted(order), order
 
@@ -101,6 +111,7 @@ def test_a_part_the_viewer_does_not_know_shows_its_json() -> None:
     document = render_html(record)
 
     assert 'stream part' in document  # named for what it is called, not left anonymous
+    assert 'unknown part' in document  # and marked as something the viewer does not know
     assert '"delta": "hello"' in document.replace('&quot;', '"')
 
 
@@ -129,11 +140,73 @@ def test_a_failed_run_shows_the_exception_and_where_it_came_from(tmp_path: Path)
     assert 'badge error' in document  # the masthead says how the run ended
 
 
+def test_a_rejected_answer_rides_on_the_call_it_was_rejected_for(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
+    agent = Agent(
+        scripted(BAD_ANSWER, GOOD_ANSWER),
+        name=AGENT_NAME,
+        instructions='You are helpful.',
+        output_type=Answer,
+        capabilities=[tracer],
+    )
+    agent.run_sync('who am I?')
+
+    feed = render_html(trace_of(tracer)).split('<section id="raw"', 1)[0]
+
+    assert 'rejected answer · output mode tool' in feed  # the refusal sits on the call that drew it
+    assert 'what the model sent' in feed
+    assert feed.count('<b>ValidationError</b>') == 1  # said once, not echoed by the retried return too
+    assert 'badge retried' in feed
+    assert '<b>from final_result</b>' not in feed  # the retried return earns no line of its own
+
+
+def test_a_call_left_awaiting_approval_shows_as_waiting_in_the_feed(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
+    agent = Agent(
+        scripted(CALL_TOOL, ANSWER),
+        name=AGENT_NAME,
+        output_type=DeferredToolRequests | str,
+        capabilities=[tracer],
+    )
+
+    @agent.tool_plain(name='get_user', requires_approval=True)
+    def get_user(user_id: str) -> str:
+        """Look up a user by id."""
+        return f'alice ({user_id})'
+
+    agent.run_sync('who am I?')
+    feed = render_html(trace_of(tracer)).split('<section id="raw"', 1)[0]
+
+    assert 'badge awaiting_approval' in feed  # the call is in the feed, marked as waiting on a person
+    assert 'alice (u1)' not in feed  # and it shows no result, because nothing ran
+
+
+def test_changed_instructions_appear_where_they_changed() -> None:
+    opening = 'You are terse.'
+    record = {
+        'messages': [
+            {'kind': 'request', 'instructions': opening, 'parts': [{'part_kind': 'user-prompt', 'content': 'go'}]},
+            {'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'ok'}]},
+            {
+                'kind': 'request',
+                'instructions': 'Now be verbose.',
+                'parts': [{'part_kind': 'user-prompt', 'content': 'again'}],
+            },
+        ]
+    }
+    feed = render_html(record).split('<section id="raw"', 1)[0]
+
+    assert feed.count(opening) == 1  # the opening shows the instructions once, not on every request
+    assert 'instructions changed' in feed
+    assert 'Now be verbose.' in feed
+
+
 def test_a_bare_message_history_renders_too() -> None:
     document = render_html([{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'hello there'}]}])
 
     assert 'hello there' in document
-    assert 'no prompt recorded' in document  # there is no run to say what was asked
+    assert 'id="setup"' not in document  # nothing was set up: no instructions, no tools to show
+    assert 'chip">finished' not in document  # and there is no run to have finished
 
 
 def test_the_server_hands_the_page_over_once_and_can_then_be_stopped() -> None:
