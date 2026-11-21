@@ -20,7 +20,7 @@ The file holds the instructions and first user prompt, every tool definition wit
 and parameter schema, the model's text and reasoning parts, each tool call with its arguments and
 duration, per-request token usage, the final output, and the full message history in Pydantic AI's
 canonical format. Runs that fail or are cancelled are traced too, with the exception and its
-traceback.
+traceback. `pydantic-tracer-view` turns any one of those files into a page you can read.
 
 ## Install
 
@@ -50,6 +50,34 @@ Pydantic AI capability, so it composes with others: `capabilities=[TraceLogger()
 ```bash
 python examples/basic.py
 ```
+
+### Viewing a trace
+
+```bash
+pydantic-tracer-view traces/support-01a1fe40-….json
+```
+
+That turns one trace into one self-contained HTML page — the run and its prompt, instructions, and
+token counts across the top; then model requests, tool calls with their arguments and timings, tool
+definitions with their parameter schemas, anything the model had to redo, the output, and the whole
+conversation with reasoning, tool calls and tool returns in order. It serves the page on a free high
+port, opens it in a browser, and exits once the browser has taken the page.
+
+The page asks for nothing else — no script, no stylesheet, no second request — so it keeps working
+after the server is gone, and the same file can be mailed or archived. `render_html` is that page,
+for a `sink=` that publishes records somewhere else.
+
+| Option | What it does |
+| --- | --- |
+| `-o, --html-file PATH` | Also write the page to `PATH`. |
+| `--no-browser` | Print the URL instead of opening a browser. |
+| `--port`, `--host` | Serve on a chosen port or address instead of a free one on `127.0.0.1`. |
+| `--timeout S` | How long to wait for the browser to fetch the page (default 20). |
+| `--linger S` | Extra seconds to keep serving once it has (default 1). |
+
+Nothing fetched the page — no browser, `--no-browser` — and the page is written next to the trace as
+`<trace>-view.html` and the command exits `1` rather than failing. The browser is whatever Python's
+`webbrowser` finds, which is `$BROWSER`, then `xdg-open`, then the rest.
 
 ### What goes in the file
 

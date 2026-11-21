@@ -5,6 +5,9 @@ with the whole conversation the model saw: the instructions and first user promp
 definitions with their descriptions and parameter schemas, the model's text and reasoning parts,
 each tool call with its arguments and duration, per-request token usage, the final output, and the
 canonical message history.
+
+[`pydantic_tracer.view`][pydantic_tracer.view] turns one of those files into a page: the
+`pydantic-tracer-view` command serves it and opens a browser, and `render_html` is the page itself.
 """
 
 from ._version import __version__
