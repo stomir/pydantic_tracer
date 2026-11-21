@@ -185,6 +185,7 @@ ol.tl > li { border: 1px solid var(--line); border-left: 3px solid var(--tone, v
 .l-part { --tone: var(--t-part); }
 .l-finished { --tone: var(--t-finished); }
 .tooldef { border: 1px solid var(--line); border-radius: 10px; padding: 9px 12px; margin: 8px 0 0; }
+.tooldef summary b { color: CanvasText; font-size: 14px; }
 .head { display: flex; gap: 8px 12px; flex-wrap: wrap; align-items: baseline; font-size: 13px; color: var(--muted); }
 .head b { color: CanvasText; font-size: 14px; }
 .head .sp { flex: 1; }
@@ -882,20 +883,33 @@ def _event_item(event: _Event) -> str:
 
 
 def _tools_body(record: Mapping[str, Any]) -> str:
-    """Each tool definition: what it is for, what it takes, and which steps could call it."""
+    """The tool list, one line per tool: its name and arguments; the description, the full
+    parameter schema and whatever else the definition carries sit behind the expander."""
     blocks = []
     for raw in _list(record.get('tools')):
         tool = _mapping(raw)
         other = _left(tool, _TOOL_KEYS)
+        tags = [item for item in (_text(tool.get('kind')), _steps(tool.get('seen_steps'))) if item]
         head = [f'<b>{escape(_text(tool.get("name")) or "tool")}</b>']
-        head += [escape(item) for item in (_text(tool.get('kind')), _steps(tool.get('seen_steps'))) if item]
-        body = (
-            _quote(_text(tool.get('description')))
-            + _label('parameters', _json_block(tool.get('parameters_json_schema')))
-            + (_details('other definition fields', _json_block(other)) if other else '')
-        )
-        blocks.append(f'<div class="tooldef"><div class="head">{" ".join(head)}</div>{body}</div>')
+        head.append(f'<span class="dim">{escape(" · ".join(tags))}</span>' if tags else '')
+        head.append(f'<span class="mono dim">{escape(_signature(tool.get("parameters_json_schema")))}</span>')
+        body = _quote(_text(tool.get('description'))) + _json_block(tool.get('parameters_json_schema'))
+        body += _details('other definition fields', _json_block(other)) if other else ''
+        summary = ' '.join(item for item in head if item)
+        blocks.append(f'<div class="tooldef"><details><summary>{summary}</summary>{body}</details></div>')
     return ''.join(blocks)
+
+
+def _signature(schema: Any) -> str:
+    """A tool's arguments as one readable line, like `code: string, limit?: integer`. Types are
+    only what the schema states flatly; anything fancier is left to the full JSON below it."""
+    values = _mapping(schema)
+    required = _list(values.get('required'))
+    arguments = []
+    for name, raw in _mapping(values.get('properties')).items():
+        kind = _text(_mapping(raw).get('type'))
+        arguments.append(f'{name}{"?" if name not in required else ""}: {kind}' if kind else name)
+    return f'({", ".join(arguments)})' if arguments else '()'
 
 
 def _retry_note(retry: Mapping[str, Any]) -> str:

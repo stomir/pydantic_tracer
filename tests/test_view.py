@@ -95,6 +95,16 @@ def test_the_page_shows_the_conversation_in_order(tmp_path: Path) -> None:
     assert order == sorted(order), order
 
 
+def test_the_tool_list_collapses_each_tool_to_name_and_arguments(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
+    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
+    opening = render_html(trace_of(tracer)).split('id="setup"', 1)[1].split('<section id="raw"', 1)[0]
+
+    assert opening.count('<summary><b>get_user</b>') == 1  # one line per tool, collapsed by default
+    assert 'user_id: string' in opening  # the arguments are on that line, no schema needed to read it
+    assert 'Look up a user by id.' in opening  # the description is one click away, not on the line
+
+
 def test_what_the_model_sent_cannot_write_the_page(tmp_path: Path) -> None:
     smuggled = [ToolCallPart('get_user', {'user_id': '<script>alert(1)</script>'}, tool_call_id='call-1')]
     tracer = tracer_for(tmp_path)
