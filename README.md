@@ -1,0 +1,182 @@
+# pydantic-tracer
+
+Attach a logger to a [Pydantic AI](https://pydantic.dev/docs/ai/) agent; after each run it saves one
+JSON file with the whole conversation the model saw.
+
+```python
+from pydantic_ai import Agent
+from pydantic_tracer import TraceLogger
+
+agent = Agent(
+    'openai:gpt-5',
+    instructions='You are terse.',
+    capabilities=[TraceLogger('traces')],
+)
+result = agent.run_sync('What is 2 + 2?')
+# -> traces/agent-0198c5e0-….json   (an unnamed agent traces as "agent"; give it a name and it uses that)
+```
+
+The file holds the instructions and first user prompt, every tool definition with its description
+and parameter schema, the model's text and reasoning parts, each tool call with its arguments and
+duration, per-request token usage, the final output, and the full message history in Pydantic AI's
+canonical format. Runs that fail or are cancelled are traced too, with the exception and its
+traceback.
+
+## Install
+
+```bash
+pip install .                # from a checkout; the package is not on PyPI yet
+```
+
+Needs Pydantic AI 2.71 or newer.
+
+## Usage
+
+Attach it to the agent for every run, or to one run only:
+
+```python
+from pydantic_tracer import TraceLogger
+
+tracer = TraceLogger('traces')
+agent = Agent('openai:gpt-5', capabilities=[tracer])
+result = agent.run_sync('hello', capabilities=[TraceLogger('debug-traces', pretty=False)])
+```
+
+`tracer.last_path` and `tracer.paths` name the files it wrote. `TraceLogger` is an ordinary
+Pydantic AI capability, so it composes with others: `capabilities=[TraceLogger(), WebSearch()]`.
+
+`examples/basic.py` runs a scripted agent end to end and prints what its trace contains:
+
+```bash
+python examples/basic.py
+```
+
+### What goes in the file
+
+```jsonc
+{
+  "schema_version": 1,
+  "tracer_version": "0.1.0",
+  "pydantic_ai_version": "2.71.0",
+  "written_at": "2026-11-21T12:10:56.511Z",
+
+  "agent": {"name": "support", "model_id": "openai:gpt-5", "output_type": "SupportAnswer"},
+
+  "run": {
+    "id": "01a1fe04-4a73-7080-94e4-9540735e4ab2",
+    "conversation_id": "01a1fe04-4a73-7080-94e4-95413c4f7730",
+    "status": "ok",                            // or "error", "cancelled"
+    "started_at": "2026-11-21T12:10:56.505Z",
+    "finished_at": "2026-11-21T12:10:56.511Z",
+    "duration_seconds": 0.006,
+    "prompt": "My flight was cancelled, what are my options?",
+    "instructions": "You are a support agent for an airline.",   // the system prompt as it reached the model
+    "model_request_count": 2,
+    "tool_call_count": 1,
+    "message_count": 5,
+    "new_message_count": 5                     // what this run added, not the history it was handed
+  },
+
+  "models": {"requested": ["openai:gpt-5"], "responded": ["gpt-5-2025-11-01"]},
+  "usage": {"input_tokens": 123, "output_tokens": 37, "cost": null, …, "requests": 2, "tool_calls": 1},
+
+  "tools": [                                   // what the model was offered, with its parameter schema
+    {
+      "name": "lookup_booking",
+      "description": "Find a booking by confirmation code.",
+      "kind": "function",
+      "parameters_json_schema": {"type": "object", "properties": {"code": {"type": "string"}}, …},
+      "return_schema": {"type": "string"},
+      "first_seen_step": 1,                    // steps count from 1
+      "seen_steps": [1, 2]                     // a definition that changed mid-run gets its own entry
+    }
+  ],
+
+  "model_requests": [
+    {
+      "step": 1, "attempt": 1,                // attempt > 1 means a fallback model or a retried request
+      "started_at": "2026-11-21T12:10:56.506Z", "finished_at": "…", "duration_seconds": 0.001,
+      "model_id": "openai:gpt-5", "response_model_name": "gpt-5-2025-11-01",
+      "streaming": false, "thinking": null, "cache": null,
+      "output_mode": "auto", "output_object": {"name": "SupportAnswer", "json_schema": {…}},
+      "tools": {"lookup_booking": "visible"},  // what the model could call, and how
+      "native_tools": [],
+      "response_parts": [{"kind": "thinking", "chars": 35}, {"kind": "tool-call", "tool_name": "lookup_booking"}],
+      "usage": {"input_tokens": 58, "output_tokens": 13, …},
+      "error": null
+    }
+  ],
+
+  "tool_calls": [
+    {
+      "step": 1, "tool_name": "lookup_booking", "tool_call_id": "call_00", "kind": "function",
+      "args": {"code": "XA7Q2"},
+      "started_at": "…", "finished_at": "…", "duration_seconds": 0.204,
+      "status": "ok",                          // or "retry", "failed", "error", "awaiting_approval", "deferred", "skipped"
+      "error": null,
+      "result": "booking XA7Q2: flight cancelled, refund 240.00"   // only with include_tool_results=True
+    }
+  ],
+  "tool_validation_errors": [],                // calls whose arguments were rejected, with the error sent back
+  "output_validation_errors": [],              // answers the model was told to redo, recorded the same way
+
+  "part_summary": {"thinking": {"count": 1, "chars": 35}, "tool-call": {"count": 2, "chars": 0}, …},
+  "output": {"summary": "Refunded 240.00 for the cancelled flight.", "refund_amount": null},
+  "error": null,                               // {"type", "message", "traceback"} when the run failed
+
+  "messages": [ /* the whole history: user prompt, thinking, tool calls, tool returns, text */ ]
+}
+```
+
+`messages` is Pydantic AI's own serialized message format, so nothing is filtered out on the way to
+the file. Everything above it is derived from it, for reading the trace top-down: what was asked,
+what was offered, what the model did about it, and how long each part took.
+
+`…` marks abridged values. A record also carries the rest of what Pydantic AI reports about the
+thing it describes — a tool definition keeps its `sequential` and `defer_loading` flags, a usage
+record keeps every token count `RunUsage` has — under Pydantic AI's own field names.
+
+## Options
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `dir` | `pydantic_traces` | Directory to write into, created if missing. |
+| `file_name` | `{agent}-{run_id}.json` | Template over `{agent}`, `{run_id}`, `{conversation_id}`, `{model}`, `{status}`, `{utc}`, `{sequence}`. A `/` in it makes subdirectories. |
+| `pretty` / `indent` | `True` / `2` | Indented JSON; `pretty=False` writes one line per record. |
+| `include_messages` | `True` | The canonical message history, which is the bulk of the file. |
+| `include_tool_definitions` | `True` | The `tools` section. |
+| `include_binary_content` | `True` | Base64 media inline. `False` replaces long payloads with a note naming their size. |
+| `include_tool_results` | `False` | Each tool's returned value next to its timing, as Python returned it. |
+| `write_on_error` | `True` | Trace failed and cancelled runs too. |
+| `sink` | `None` | Called with the record instead of writing a file: `TraceLogger(sink=records.append)`. |
+| `id`, `description`, `defer_loading` | `None`, `None`, `False` | The ordinary capability options. |
+
+## Details
+
+- **Files are atomic.** A trace lands through a temporary file and a rename, so a reader never sees
+  half a file, and mode `0600` because prompts and tool output carry whatever the user typed.
+- **Nothing raises into the run.** If a trace cannot be built or written, it is reported on the
+  `pydantic_tracer` logger and as a `UserWarning`, and the run continues.
+- **Concurrent runs stay apart.** Each run is captured on its own, keyed by its run id, so one
+  logger instance on a shared agent records each of them separately.
+- **Dead ends are recorded, not hidden.** A tool call gets its ending in `status`: a call waiting on
+  a person is `"awaiting_approval"`, one handed to something outside the agent is `"deferred"`, one
+  the tool asked the model to retry is `"retry"`; a parked call leaves `finished_at` and
+  `duration_seconds` null, because nothing ran. Rejected work appears twice over: as the retried
+  tool return in `messages`, and in `tool_validation_errors` (bad arguments) or
+  `output_validation_errors` (a rejected answer) with the error the model was sent. A streamed answer
+  is recorded once, not once per chunk.
+- **`tool_calls` is what the model called to get an answer.** A structured answer that arrives as a
+  `final_result` tool call is the run's output, so it is counted in `output`, not as a tool call.
+- **A failed run still has a trace.** Its history holds everything up to the failure, with the
+  half-finished request or response left as `state: "interrupted"`.
+- **Durable execution** (Temporal, DBOS, …) runs a conversation across processes, so a trace holds
+  what its own process saw of the run.
+
+## Development
+
+```bash
+uv pip install -e ".[dev]"   # or pip install -e ".[dev]"
+pytest
+ruff check src tests examples
+```

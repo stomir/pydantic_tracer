@@ -1,0 +1,13 @@
+# Build and test droppings
+__pycache__/
+*.py[co]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.egg-info/
+
+# Traces the example and a default-configured logger leave in the checkout
+traces/
+pydantic_traces/
