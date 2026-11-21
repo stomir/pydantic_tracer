@@ -205,29 +205,6 @@ def test_failed_run_is_still_traced(tmp_path: Path) -> None:
     assert parts_of(trace, 'user-prompt')[0]['content'] == 'who am I?'
 
 
-def test_failed_run_is_skipped_when_write_on_error_is_off(tmp_path: Path) -> None:
-    tracer = tracer_for(tmp_path, write_on_error=False)
-    agent = agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer, tool=explode)
-
-    with pytest.raises(RuntimeError, match='database on fire'):
-        agent.run_sync('who am I?')
-
-    assert tracer.last_path is None
-    assert not (tmp_path / DIR).exists()
-
-
-def test_sink_receives_the_record_instead_of_a_file(tmp_path: Path) -> None:
-    records: list[dict[str, Any]] = []
-    tracer = tracer_for(tmp_path, sink=records.append)
-    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
-
-    assert len(records) == 1
-    assert records[0]['run']['status'] == 'ok'
-    assert records[0]['tracer_version'] == pydantic_tracer.__version__
-    assert tracer.paths == [] and tracer.last_path is None
-    assert not (tmp_path / DIR).exists()
-
-
 def test_tool_arguments_that_fail_validation_are_recorded(tmp_path: Path) -> None:
     tracer = tracer_for(tmp_path)
     wrong_call = [ToolCallPart('get_user', {'wrong': 1}, tool_call_id='call-bad')]
@@ -311,37 +288,14 @@ def test_a_streamed_answer_is_recorded_once_not_per_chunk(tmp_path: Path) -> Non
     assert trace['output_validation_errors'][0]['output'] == '{"user_name": 7}'
 
 
-def test_tool_results_are_recorded_only_when_asked_for(tmp_path: Path) -> None:
-    plain = tracer_for(tmp_path)
-    agent_with_tool(scripted(CALL_TOOL, ANSWER), plain).run_sync('who am I?')
-    assert 'result' not in trace_of(plain)['tool_calls'][0]
-
-    recorded = tracer_for(tmp_path, include_tool_results=True)
-    agent_with_tool(scripted(CALL_TOOL, ANSWER), recorded).run_sync('who am I?')
-    assert trace_of(recorded)['tool_calls'][0]['result'] == 'alice (u1)'
+def test_tool_results_are_recorded_next_to_their_timing(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
+    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
+    assert trace_of(tracer)['tool_calls'][0]['result'] == 'alice (u1)'
 
 
-def test_sections_can_be_left_out(tmp_path: Path) -> None:
-    no_messages = tracer_for(tmp_path, include_messages=False)
-    agent_with_tool(scripted(CALL_TOOL, ANSWER), no_messages).run_sync('who am I?')
-    trace = trace_of(no_messages)
-    assert 'messages' not in trace
-    assert trace['part_summary'] == {}
-    assert trace['model_requests'][0]['response_parts'] == [
-        {'kind': 'thinking', 'chars': len(REASONING)},
-        {'kind': 'tool-call', 'tool_name': 'get_user'},
-    ]
-    assert [entry['name'] for entry in trace['tools']] == ['get_user']
-
-    no_tools = tracer_for(tmp_path, include_tool_definitions=False)
-    agent_with_tool(scripted(CALL_TOOL, ANSWER), no_tools).run_sync('who am I?')
-    trace = trace_of(no_tools)
-    assert trace['tools'] == []
-    assert parts_of(trace, 'tool-return')[0]['content'] == 'alice (u1)'
-
-
-def test_compact_traces_are_one_line(tmp_path: Path) -> None:
-    tracer = tracer_for(tmp_path, pretty=False)
+def test_traces_are_one_line(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
     agent_with_tool(scripted(ANSWER), tracer).run_sync('who am I?')
 
     path = tracer.last_path
@@ -351,16 +305,15 @@ def test_compact_traces_are_one_line(tmp_path: Path) -> None:
     assert json.loads(text)['run']['status'] == 'ok'
 
 
-def test_base64_media_can_be_replaced_with_its_size(tmp_path: Path) -> None:
+def test_base64_media_is_recorded_inline(tmp_path: Path) -> None:
     media = BinaryContent(data=b'x' * 2000, media_type='image/png')
 
-    for include, marker in ((True, 'eHh4'), (False, '<binary content omitted')):
-        tracer = tracer_for(tmp_path, include_binary_content=include)
-        agent = Agent(scripted(ANSWER), name=AGENT_NAME, capabilities=[tracer])
-        agent.run_sync([media, 'what is this?'])
+    tracer = tracer_for(tmp_path)
+    agent = Agent(scripted(ANSWER), name=AGENT_NAME, capabilities=[tracer])
+    agent.run_sync([media, 'what is this?'])
 
-        data = parts_of(trace_of(tracer), 'user-prompt')[0]['content'][0]['data']
-        assert data.startswith(marker), (include, data[:40])
+    data = parts_of(trace_of(tracer), 'user-prompt')[0]['content'][0]['data']
+    assert data.startswith('eHh4')
 
 
 def test_concurrent_runs_keep_their_own_trace(tmp_path: Path) -> None:

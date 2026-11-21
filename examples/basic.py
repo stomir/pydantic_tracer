@@ -40,7 +40,7 @@ def scripted_model() -> FunctionModel:
     return FunctionModel(responder, model_name='openai:gpt-5')
 
 
-tracer = TraceLogger(Path('traces'), include_tool_results=True)
+tracer = TraceLogger(Path('traces'))
 agent = Agent(
     scripted_model(),
     name='support',

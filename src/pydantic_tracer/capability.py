@@ -56,15 +56,16 @@ logger = logging.getLogger('pydantic_tracer')
 _MAX_TRACKED_RUNS = 16
 
 """Tool-call outcomes that are control flow rather than failure, and how each is reported."""
-_CONTROL_FLOW: tuple[tuple[type[BaseException], str], ...] = (
-    (ApprovalRequired, 'awaiting_approval'),
-    (CallDeferred, 'deferred'),
-    (SkipToolExecution, 'skipped'),
-    (ModelRetry, 'retry'),
-    (ToolRetryError, 'retry'),
-    (ToolFailed, 'failed'),
-    (ToolFailedError, 'failed'),
-)
+_CONTROL_FLOW: dict[str, tuple[type[BaseException], ...]] = {
+    'awaiting_approval': (ApprovalRequired,),
+    'deferred': (CallDeferred,),
+    'skipped': (SkipToolExecution,),
+    'retry': (ModelRetry, ToolRetryError),
+    'failed': (ToolFailed, ToolFailedError),
+}
+
+"""The tail of a model-request record: what an attempt has no answer for until the response comes back."""
+_NOT_YET: tuple[str, ...] = ('response_model_name', 'response_parts', 'usage', 'duration_seconds', 'error')
 
 
 @dataclass
@@ -124,7 +125,7 @@ class TraceLogger(AbstractCapability[Any]):
 
     The file is written even when the run fails or is cancelled, carrying `status: "error"` (or
     `"cancelled"`) and the exception with its traceback, so the trace of a broken run is exactly as
-    available as the trace of a good one. Set `write_on_error=False` to keep only successful runs.
+    available as the trace of a good one.
 
     A run that never reaches a model request still writes a file: the prompt and tool definitions
     are the part you want when the run died before answering.
@@ -140,14 +141,6 @@ class TraceLogger(AbstractCapability[Any]):
     # Fields the dataclass machinery sees; `__init__` is written by hand below.
     dir: Path = field(default=DEFAULT_DIR)
     file_name: str = field(default=DEFAULT_FILE_NAME)
-    pretty: bool = True
-    indent: int = 2
-    include_messages: bool = True
-    include_tool_definitions: bool = True
-    include_binary_content: bool = True
-    include_tool_results: bool = False
-    write_on_error: bool = True
-    sink: Callable[[TraceRecord], None] | None = None
     _state: _TraceState | None = field(default=None, init=False, repr=False, compare=False)
 
     def __init__(
@@ -155,14 +148,6 @@ class TraceLogger(AbstractCapability[Any]):
         dir: str | Path | None = None,
         *,
         file_name: str = DEFAULT_FILE_NAME,
-        pretty: bool = True,
-        indent: int = 2,
-        include_messages: bool = True,
-        include_tool_definitions: bool = True,
-        include_binary_content: bool = True,
-        include_tool_results: bool = False,
-        write_on_error: bool = True,
-        sink: Callable[[TraceRecord], None] | None = None,
         id: str | None = None,
         description: str | None = None,
         defer_loading: bool = False,
@@ -171,23 +156,9 @@ class TraceLogger(AbstractCapability[Any]):
 
         Args:
             dir: Directory to write traces into, created if missing. Defaults to `pydantic_traces`
-                under the current directory. Ignored when `sink=` is given.
+                under the current directory.
             file_name: File-name template, see
-                [`trace_file_name`][pydantic_tracer.trace_file_name] for the placeholders. Ignored
-                when `sink=` is given.
-            pretty: Indent the JSON. Off gives one-line records, which suit a log shipper.
-            indent: Spaces per level when `pretty`.
-            include_messages: Include the canonical message history. Off leaves the metadata, tool
-                definitions and per-request timeline, which is most of what a diff needs.
-            include_tool_definitions: Include the tool definitions each step offered the model.
-            include_binary_content: Keep base64 media inline. Off replaces long payloads with a note
-                naming their size, which keeps traces of image-heavy runs readable.
-            include_tool_results: Also record each tool's returned value next to its timing. The
-                message history already carries tool returns, so this only adds the pre-conversion
-                Python value.
-            write_on_error: Save the trace of a failed or cancelled run too.
-            sink: Called with the finished record instead of writing a file, for sending traces to a
-                test assertion, a queue, or your own storage.
+                [`trace_file_name`][pydantic_tracer.trace_file_name] for the placeholders.
             id: Capability id, needed only to address this capability from within a run.
             description: Description recorded on the capability.
             defer_loading: Hide the capability's own tools and instructions until the model loads
@@ -196,14 +167,6 @@ class TraceLogger(AbstractCapability[Any]):
         super().__init__()
         self.dir = DEFAULT_DIR if dir is None else Path(dir)
         self.file_name = file_name
-        self.pretty = pretty
-        self.indent = indent
-        self.include_messages = include_messages
-        self.include_tool_definitions = include_tool_definitions
-        self.include_binary_content = include_binary_content
-        self.include_tool_results = include_tool_results
-        self.write_on_error = write_on_error
-        self.sink = sink
         self.id = id
         self.description = description
         self.defer_loading = defer_loading
@@ -219,7 +182,7 @@ class TraceLogger(AbstractCapability[Any]):
 
     @property
     def paths(self) -> list[Path]:
-        """Trace files this logger has written, oldest first. Empty while a `sink=` owns the records."""
+        """Trace files this logger has written, oldest first."""
         state = self._trace_state
         with state.lock:
             return list(state.paths)
@@ -237,12 +200,8 @@ class TraceLogger(AbstractCapability[Any]):
         result: AgentRunResult[Any] | None = None
         try:
             result = await handler()
-        except asyncio.CancelledError as error:
-            capture.status = 'cancelled'
-            capture.error = error_info(error)
-            raise
         except BaseException as error:  # a trace exists precisely because a run broke
-            capture.status = 'error'
+            capture.status = 'cancelled' if isinstance(error, asyncio.CancelledError) else 'error'
             capture.error = error_info(error)
             raise
         finally:
@@ -255,18 +214,13 @@ class TraceLogger(AbstractCapability[Any]):
     # --- Tool definitions ---
 
     async def prepare_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        if self.include_tool_definitions:
-            capture = self._capture(ctx)
-            for tool_def in tool_defs:
-                self._record_tool_def(capture, _tool_def_json(tool_def), ctx.run_step)
+        capture = self._capture(ctx)
+        for tool_def in tool_defs:
+            self._record_tool_def(capture, _tool_def_json(tool_def), ctx.run_step)
         return tool_defs
 
-    async def prepare_output_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
-        if self.include_tool_definitions:
-            capture = self._capture(ctx)
-            for tool_def in tool_defs:
-                self._record_tool_def(capture, _tool_def_json(tool_def), ctx.run_step)
-        return tool_defs
+    # Output tools are recorded exactly like function tools.
+    prepare_output_tools = prepare_tools
 
     # --- Model requests ---
 
@@ -288,17 +242,12 @@ class TraceLogger(AbstractCapability[Any]):
             'output_object': to_jsonable(params.output_object),
             'tools': {tool.name: params.visibility_of(tool.name) for tool in params.function_tools},
             'native_tools': [native.kind for native in params.native_tools],
-            'response_model_name': None,
-            'response_parts': None,
-            'usage': None,
-            'duration_seconds': None,
-            'error': None,
         }
+        record.update(dict.fromkeys(_NOT_YET, None))
         capture.requests[(ctx.run_step, request_context.attempt)] = record
         _add_unique(capture.models_requested, record['model_id'])
-        if self.include_tool_definitions:
-            for native in params.native_tools:
-                self._record_tool_def(capture, _native_tool_json(native), ctx.run_step)
+        for native in params.native_tools:
+            self._record_tool_def(capture, _native_tool_json(native), ctx.run_step)
         return request_context
 
     async def prepare_model_request(
@@ -315,11 +264,7 @@ class TraceLogger(AbstractCapability[Any]):
             record['attempt'] = request_context.attempt
             record['started_at'] = isoformat(utc_now())
             record['_started_mono'] = monotonic()
-            record['duration_seconds'] = None
-            record['usage'] = None
-            record['response_parts'] = None
-            record['response_model_name'] = None
-            record['error'] = None
+            record.update(dict.fromkeys(_NOT_YET, None))
             capture.requests[key] = record
         model_id = _model_label(request_context.model, request_context.model_id)
         record['model_id'] = model_id
@@ -386,8 +331,7 @@ class TraceLogger(AbstractCapability[Any]):
             entry['error'] = error_info(error)
             raise
         else:
-            if self.include_tool_results:
-                entry['result'] = to_jsonable(result)
+            entry['result'] = to_jsonable(result)
         finally:
             entry['finished_at'] = isoformat(utc_now())
             entry['duration_seconds'] = duration_seconds(started_mono, monotonic())
@@ -539,21 +483,10 @@ class TraceLogger(AbstractCapability[Any]):
             sequence = state.sequence + 1
             state.sequence = sequence
 
-        if capture.status != 'ok' and not self.write_on_error:
-            return
-
         try:
             record = self._build(capture, ctx, result)
         except Exception as error:  # noqa: BLE001
             self._report(f'could not build the run trace: {error!r}')
-            return
-
-        sink = self.sink
-        if sink is not None:
-            try:
-                sink(record)
-            except Exception as error:  # noqa: BLE001
-                self._report(f'could not hand the run trace to the sink: {error!r}')
             return
 
         try:
@@ -561,8 +494,6 @@ class TraceLogger(AbstractCapability[Any]):
                 record,
                 dir=self.dir,
                 file_name=self.file_name,
-                pretty=self.pretty,
-                indent=self.indent,
                 sequence=sequence,
             )
         except Exception as error:  # noqa: BLE001
@@ -575,11 +506,7 @@ class TraceLogger(AbstractCapability[Any]):
 
     def _build(self, capture: _RunCapture, ctx: RunContext[Any], result: AgentRunResult[Any] | None) -> TraceRecord:
         messages = _messages(capture, ctx, result)
-        messages_json = (
-            messages_to_jsonable(messages, include_binary_content=self.include_binary_content)
-            if self.include_messages
-            else None
-        )
+        messages_json = messages_to_jsonable(messages)
         responded = list(capture.models_responded)
         for name in _responded_names(messages):
             _add_unique(responded, name)
@@ -617,12 +544,11 @@ class TraceLogger(AbstractCapability[Any]):
             'tool_calls': [_public(entry) for entry in capture.tool_calls.values()],
             'tool_validation_errors': list(capture.tool_validation_errors),
             'output_validation_errors': list(capture.output_validation_errors),
-            'part_summary': summarize_messages(messages_json or []),
+            'part_summary': summarize_messages(messages_json),
             'output': to_jsonable(result.output) if result is not None else None,
             'error': capture.error,
+            'messages': messages_json,
         }
-        if messages_json is not None:
-            record['messages'] = messages_json
         return record
 
     def _report(self, message: str) -> None:
@@ -708,8 +634,8 @@ def _native_tool_json(tool: AbstractNativeTool) -> dict[str, Any]:
 
 
 def _tool_status(error: BaseException) -> str:
-    for error_type, status in _CONTROL_FLOW:
-        if isinstance(error, error_type):
+    for status, error_types in _CONTROL_FLOW.items():
+        if isinstance(error, error_types):  # the groups are disjoint, so any order reads the same
             return status
     return 'error'
 

@@ -1,7 +1,7 @@
 """Turning a trace record into a file on disk.
 
 :func:`write_trace` is what :class:`~pydantic_tracer.TraceLogger` calls; it is public so a record
-built some other way, or received from a `sink=`, can be saved the same way.
+built some other way can be saved the same way.
 """
 
 from __future__ import annotations
@@ -33,16 +33,10 @@ class _Defaults(dict[str, str]):
         return ''
 
 
-def dump_trace(record: TraceRecord, *, pretty: bool = True, indent: int = 2) -> str:
-    """Serialize a record to JSON text, keeping non-ASCII text as it was written."""
+def dump_trace(record: TraceRecord) -> str:
+    """Serialize a record to one line of JSON, keeping non-ASCII text as it was written."""
     stamped = stamp_provenance(record)
-    return json.dumps(
-        stamped,
-        indent=indent if pretty else None,
-        separators=None if pretty else (',', ':'),
-        ensure_ascii=False,
-        default=to_jsonable,
-    )
+    return json.dumps(stamped, separators=(',', ':'), ensure_ascii=False, default=to_jsonable)
 
 
 def trace_file_name(
@@ -75,8 +69,6 @@ def write_trace(
     *,
     dir: str | os.PathLike[str] = DEFAULT_DIR,
     file_name: str = DEFAULT_FILE_NAME,
-    pretty: bool = True,
-    indent: int = 2,
     sequence: int = 1,
 ) -> Path:
     """Write a record to `dir / trace_file_name(...)`, creating directories, and return the path.
@@ -85,7 +77,7 @@ def write_trace(
     reader never sees a half-written trace. Mode `0600`, because prompts and tool output carry
     whatever the user typed into them.
     """
-    text = dump_trace(record, pretty=pretty, indent=indent)
+    text = dump_trace(record)
     target = Path(dir) / trace_file_name(record, file_name, sequence=sequence)
     target.parent.mkdir(parents=True, exist_ok=True)
 

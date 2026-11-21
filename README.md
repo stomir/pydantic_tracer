@@ -39,7 +39,7 @@ from pydantic_tracer import TraceLogger
 
 tracer = TraceLogger('traces')
 agent = Agent('openai:gpt-5', capabilities=[tracer])
-result = agent.run_sync('hello', capabilities=[TraceLogger('debug-traces', pretty=False)])
+result = agent.run_sync('hello', capabilities=[TraceLogger('debug-traces')])
 ```
 
 `tracer.last_path` and `tracer.paths` name the files it wrote. `TraceLogger` is an ordinary
@@ -68,8 +68,8 @@ high port, opens it in a browser, and exits once the browser has taken the page.
 The page asks for nothing else — no script, no stylesheet, no second request — so it keeps working
 after the server is gone, and the same file can be mailed or archived. JSON blocks arrive already
 coloured — keys, strings, numbers and bare words each in their own hue — painted by the same
-renderer rather than a script. `render_html` is that page, for a `sink=` that publishes records
-somewhere else.
+renderer rather than a script. `render_html` is that page, public for anyone holding a record from
+somewhere other than a file.
 
 | Option | What it does |
 | --- | --- |
@@ -84,6 +84,8 @@ Nothing fetched the page — no browser, `--no-browser` — and the page is writ
 `webbrowser` finds, which is `$BROWSER`, then `xdg-open`, then the rest.
 
 ### What goes in the file
+
+A record is one line of JSON, shown here indented and annotated.
 
 ```jsonc
 {
@@ -146,7 +148,7 @@ Nothing fetched the page — no browser, `--no-browser` — and the page is writ
       "started_at": "…", "finished_at": "…", "duration_seconds": 0.204,
       "status": "ok",                          // or "retry", "failed", "error", "awaiting_approval", "deferred", "skipped"
       "error": null,
-      "result": "booking XA7Q2: flight cancelled, refund 240.00"   // only with include_tool_results=True
+      "result": "booking XA7Q2: flight cancelled, refund 240.00"   // the value Python returned
     }
   ],
   "tool_validation_errors": [],                // calls whose arguments were rejected, with the error sent back
@@ -174,13 +176,6 @@ record keeps every token count `RunUsage` has — under Pydantic AI's own field 
 | --- | --- | --- |
 | `dir` | `pydantic_traces` | Directory to write into, created if missing. |
 | `file_name` | `{agent}-{run_id}.json` | Template over `{agent}`, `{run_id}`, `{conversation_id}`, `{model}`, `{status}`, `{utc}`, `{sequence}`. A `/` in it makes subdirectories. |
-| `pretty` / `indent` | `True` / `2` | Indented JSON; `pretty=False` writes one line per record. |
-| `include_messages` | `True` | The canonical message history, which is the bulk of the file. |
-| `include_tool_definitions` | `True` | The `tools` section. |
-| `include_binary_content` | `True` | Base64 media inline. `False` replaces long payloads with a note naming their size. |
-| `include_tool_results` | `False` | Each tool's returned value next to its timing, as Python returned it. |
-| `write_on_error` | `True` | Trace failed and cancelled runs too. |
-| `sink` | `None` | Called with the record instead of writing a file: `TraceLogger(sink=records.append)`. |
 | `id`, `description`, `defer_loading` | `None`, `None`, `False` | The ordinary capability options. |
 
 ## Details

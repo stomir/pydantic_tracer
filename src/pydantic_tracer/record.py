@@ -29,15 +29,12 @@ __all__ = [
 
 SCHEMA_VERSION = 1
 
-"""Base64 longer than this is treated as bulk media rather than content someone wants to read."""
-_BINARY_OMIT_THRESHOLD = 512
-
 
 class TraceRecord(TypedDict, total=False):
     """One saved agent run.
 
-    All keys are optional: `error` appears only on a failed run, `messages` only when
-    `include_messages` is on, and `output` only when the run produced a result.
+    All keys are optional: `error` appears only on a failed run and `output` only when the run
+    produced a result.
     """
 
     schema_version: int
@@ -86,17 +83,9 @@ def to_jsonable(value: Any) -> Any:
     return to_jsonable_python(value, fallback=str)
 
 
-def messages_to_jsonable(
-    messages: Sequence[ModelMessage], *, include_binary_content: bool = True
-) -> list[dict[str, Any]]:
-    """Render message history as JSON-safe dicts in Pydantic AI's canonical message format.
-
-    With `include_binary_content=False`, base64 payloads are replaced by a note naming their size,
-    so a trace of an image-heavy conversation stays readable.
-    """
+def messages_to_jsonable(messages: Sequence[ModelMessage]) -> list[dict[str, Any]]:
+    """Render message history as JSON-safe dicts in Pydantic AI's canonical message format."""
     dumped = ModelMessagesTypeAdapter.dump_python(list(messages), mode='json')
-    if not include_binary_content:
-        dumped = [_omit_binary(item) for item in dumped]
     return [dict(item) for item in dumped]
 
 
@@ -152,15 +141,3 @@ def isoformat_or_none(value: datetime | None) -> str | None:
 def duration_seconds(started_mono: float, ended_mono: float) -> float:
     """Wall-clock seconds between two `time.monotonic` readings, rounded to milliseconds."""
     return round(ended_mono - started_mono, 3)
-
-
-def _omit_binary(value: Any) -> Any:
-    """Replace long base64 payloads with a note about their size, recursively."""
-    if isinstance(value, dict):
-        data = value.get('data')
-        if value.get('kind') == 'binary' and isinstance(data, str) and len(data) > _BINARY_OMIT_THRESHOLD:
-            return {**value, 'data': f'<binary content omitted: {len(data)} base64 chars>'}
-        return {key: _omit_binary(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_omit_binary(item) for item in value]
-    return value

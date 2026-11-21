@@ -33,18 +33,9 @@ __all__ = ['PageServer', 'main', 'render_html']
 _SECTIONS = (('timeline', 'Timeline'), ('setup', 'Instructions & tools'), ('raw', 'Raw record'))
 """Where the page can jump to."""
 
-_KIND_TITLES = {
-    'system': 'system',
-    'request': 'request',
-    'user': 'user',
-    'reasoning': 'reasoning',
-    'call': 'tool call',
-    'return': 'tool result',
-    'answer': 'answer',
-    'part': 'unknown part',
-    'finished': 'finished',
-}
-"""The label on each event. The kind must be said out loud, or the colours cannot be read."""
+_KIND_TITLES = {'call': 'tool call', 'return': 'tool result', 'part': 'unknown part'}
+"""Chips whose wording differs from the kind they name; the rest show their kind as called.
+The kind must be said out loud, or the colours cannot be read."""
 
 _PART_KINDS = {
     'thinking': 'reasoning',
@@ -54,19 +45,8 @@ _PART_KINDS = {
 }
 """Which colour a message part of each kind earns; anything else is shown as an unknown part."""
 
-_LABELS = {
-    'ok': 'ok',
-    'success': 'success',
-    'error': 'error',
-    'failed': 'failed',
-    'cancelled': 'cancelled',
-    'interrupted': 'interrupted',
-    'awaiting_approval': 'awaiting approval',
-    'deferred': 'deferred',
-    'skipped': 'skipped',
-    'retry': 'retried by the tool',
-    'retried': 'retried',
-}
+_LABELS = {'awaiting_approval': 'awaiting approval', 'retry': 'retried by the tool'}
+"""Statuses whose words differ from their key; `_label_or` shows the rest as they are called."""
 
 _TOOL_KEYS = ('name', 'description', 'kind', 'parameters_json_schema')
 """What a tool definition shows by name; the rest is collected underneath."""
@@ -204,7 +184,7 @@ def render_html(record: Mapping[str, Any] | list[Any]) -> str:
     whatever it has, and a section the viewer does not recognise falls back to its JSON.
 
     Args:
-        record: the trace record, as loaded from a file or handed to a `sink`. A bare message history
+        record: the trace record, as loaded from a file. A bare message history
             (what `all_messages_json` returns) works too and renders as the conversation alone.
 
     Returns:
@@ -553,20 +533,18 @@ def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
                 part_events.append(_Event('part', next(counter), when=when, at=stamp, body=details))
         events.extend(part_events)
 
-    for call_id in sorted(rejections):  # rejections whose call is not in this history
-        step_time = step_times.get(_text(rejections[call_id][0][1].get('step')))
-        for what, item in rejections[call_id]:
+    for _call_id, notes in sorted(rejections.items()):  # rejections whose call is not in this history
+        step_time = step_times.get(_text(notes[0][1].get('step')))
+        for what, item in notes:
             events.append(_rejection_event(what, item, step_time, next(counter)))
-    for call_id in sorted(entries):  # calls the history has no part for: parked, or trimmed away
-        entry = entries[call_id]
+    for call_id, entry in sorted(entries.items()):  # calls the history has no part for: parked, or trimmed away
         events.append(_parked_event(call_id, entry, step_times.get(_text(entry.get('step'))), next(counter)))
     for entry in anonymous:
         events.append(_parked_event('', entry, step_times.get(_text(entry.get('step'))), next(counter)))
 
     opening = _opening_body(record, run, messages, instructions)
     if opening:
-        known = [event.when for event in events if event.when is not None]
-        earliest = _when(run.get('started_at')) or (min(known) if known else None)
+        earliest = _when(run.get('started_at')) or min((event.when for event in events if event.when), default=None)
         events.append(
             _Event(
                 'system',
@@ -581,8 +559,8 @@ def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
         )
 
     if 'run' in record:
-        known = [event.when for event in events if event.when is not None]
-        events.append(_finish_event(record, run, max(known, default=None), next(counter)))
+        latest = max((event.when for event in events if event.when), default=None)
+        events.append(_finish_event(record, run, latest, next(counter)))
 
     events.sort(key=lambda event: (event.when or _EPOCH, event.phase, event.order))
     return events
@@ -602,7 +580,7 @@ def _request_event(request: Mapping[str, Any], when: datetime | None, order: int
         f'output mode {_text(request.get("output_mode")) or "unknown"}',
     ]
     if 'streaming' in request:
-        lines.append(f'streaming {_yes(request.get("streaming"))}')
+        lines.append(f'streaming {_text(request.get("streaming"))}')
     meta = (
         f'step {_text(request.get("step"))}',
         f'attempt {attempt}' if attempt and attempt != '1' else '',
@@ -894,9 +872,8 @@ def _tools_body(record: Mapping[str, Any]) -> str:
     for raw in _list(record.get('tools')):
         tool = _mapping(raw)
         other = _left(tool, _TOOL_KEYS)
-        tags = [_text(tool.get('kind'))]
         head = [f'<b>{escape(_text(tool.get("name")) or "tool")}</b>']
-        head.append(f'<span class="dim">{escape(" · ".join(tags))}</span>' if tags else '')
+        head.append(f'<span class="dim">{escape(_text(tool.get("kind")))}</span>' if tool.get('kind') else '')
         head.append(f'<span class="mono dim">{escape(_signature(tool.get("parameters_json_schema")))}</span>')
         body = _quote(_text(tool.get('description'))) + _json_block(tool.get('parameters_json_schema'))
         body += _details('other definition fields', _json_block(other)) if other else ''
@@ -1130,10 +1107,6 @@ def _count(value: Any) -> str:
     return _text(value)
 
 
-def _yes(value: Any) -> str:
-    return '' if value is None else _text(value)
-
-
 def _seconds(value: Any) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return _text(value)
@@ -1146,13 +1119,10 @@ def _when(value: Any) -> datetime | None:
     if isinstance(value, datetime):
         parsed = value
     else:
-        text = _text(value)
-        if not text:
-            return None
         try:
-            parsed = datetime.fromisoformat(text)
+            parsed = datetime.fromisoformat(_text(value))
         except ValueError:
-            return None
+            return None  # includes the empty string: a field that was never recorded
     return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
