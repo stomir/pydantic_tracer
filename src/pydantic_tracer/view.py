@@ -458,6 +458,9 @@ class _Event:
     at: str = ''
     """Timestamp text shown to the reader, kept apart from the parsed `when` used for sorting."""
     anchor: str = ''
+    folded: bool = False
+    """Show only the kind chip until the reader expands it. Used for the repeated request bars,
+    which are scaffolding: their place in the feed is the point, their contents are for close-up."""
 
 
 def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
@@ -619,11 +622,8 @@ def _request_event(request: Mapping[str, Any], when: datetime | None, order: int
         f'answered by {answered}' if answered else '',
         _usage_line(request.get('usage')),
     )
-    body = (
-        _row(' · '.join(lines))
-        + _row(f'answered with: {parts or "nothing"}')
-        + _error_block(_mapping(request.get('error')))
-    )
+    error = _mapping(request.get('error'))
+    body = _row(' · '.join(lines)) + _row(f'answered with: {parts or "nothing"}') + _error_block(error)
     return _Event(
         'request',
         order,
@@ -633,6 +633,8 @@ def _request_event(request: Mapping[str, Any], when: datetime | None, order: int
         title=_text(request.get('model_id')) or 'model request',
         meta=tuple(item for item in meta if item),
         body=body,
+        badge='error' if error else '',
+        folded=True,
     )
 
 
@@ -650,6 +652,7 @@ def _answered_event(message: Mapping[str, Any], when: datetime | None, stamp: st
         title=_text(message.get('model_name')) or 'model response',
         meta=tuple(item for item in meta if item),
         badge=state if state and state != 'complete' else '',
+        folded=True,
     )
 
 
@@ -869,17 +872,32 @@ def _finish_event(record: Mapping[str, Any], run: Mapping[str, Any], latest: dat
 
 
 def _event_item(event: _Event) -> str:
-    """One timeline event as one line of the feed: its colour chip, what it is, and what it carries."""
-    head = [f'<span class="chip">{escape(_KIND_TITLES.get(event.kind, event.kind))}</span>']
+    """One timeline event as one line of the feed: its colour chip, what it is, and what it carries.
+
+    A folded event shows its chip alone — `REQUEST` between two answers is enough to place them —
+    and opens to the head and body the full record warrants.
+    """
+    chip = f'<span class="chip">{escape(_KIND_TITLES.get(event.kind, event.kind))}</span>'
+    badge_html = (
+        f'<span class="badge {escape(event.badge)}">{escape(_label_or(event.badge))}</span>' if event.badge else ''
+    )
+    head = [chip]
     if event.title:
         head.append(f'<b>{escape(event.title)}</b>')
-    if event.badge:
-        head.append(f'<span class="badge {escape(event.badge)}">{escape(_label_or(event.badge))}</span>')
+    if badge_html:
+        head.append(badge_html)
     head.extend(escape(item) for item in event.meta if item)
     if event.at:
         head.append(f'<span class="mono dim">{escape(_stamp(event.at))}</span>')
+    if event.folded:
+        # the chip and any badge stay on the line — a failed attempt must not hide behind its own fold
+        rest_items = [item for item in head[1:] if item != badge_html]
+        rest = f'<div class="head">{" ".join(rest_items)}</div>' if rest_items else ''
+        inner = f'<details><summary>{chip}{badge_html}</summary>{rest}{event.body}</details>'
+    else:
+        inner = f'<div class="head">{" ".join(head)}</div>{event.body}'
     anchor = f' id="{event.anchor}"' if event.anchor else ''
-    return f'<li class="ev ev-{escape(event.kind)}"{anchor}><div class="head">{" ".join(head)}</div>{event.body}</li>'
+    return f'<li class="ev ev-{escape(event.kind)}"{anchor}>{inner}</li>'
 
 
 def _tools_body(record: Mapping[str, Any]) -> str:
@@ -889,7 +907,7 @@ def _tools_body(record: Mapping[str, Any]) -> str:
     for raw in _list(record.get('tools')):
         tool = _mapping(raw)
         other = _left(tool, _TOOL_KEYS)
-        tags = [item for item in (_text(tool.get('kind')), _steps(tool.get('seen_steps'))) if item]
+        tags = [_text(tool.get('kind'))]
         head = [f'<b>{escape(_text(tool.get("name")) or "tool")}</b>']
         head.append(f'<span class="dim">{escape(" · ".join(tags))}</span>' if tags else '')
         head.append(f'<span class="mono dim">{escape(_signature(tool.get("parameters_json_schema")))}</span>')
@@ -1021,11 +1039,6 @@ def _usage_line(usage: Any) -> str:
         if values.get(key):
             line += f' · {_count(values[key])} {label}'
     return line
-
-
-def _steps(steps: Any) -> str:
-    values = _list(steps)
-    return f'steps {", ".join(_text(value) for value in values)}' if values else ''
 
 
 def _label_or(value: str, otherwise: str = 'unknown') -> str:

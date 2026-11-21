@@ -191,6 +191,16 @@ def test_a_call_left_awaiting_approval_shows_as_waiting_in_the_feed(tmp_path: Pa
     assert 'alice (u1)' not in feed  # and it shows no result, because nothing ran
 
 
+def test_request_bars_fold_to_their_one_word_unless_you_open_them(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
+    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
+    timeline = render_html(trace_of(tracer)).split('id="timeline"', 1)[1].split('<section id="raw"', 1)[0]
+
+    assert timeline.count('<summary><span class="chip">request</span></summary>') == 2  # one line per step
+    assert 'answered by' in timeline  # the round trip's particulars are one click away
+    assert 'tools get_user=visible' in timeline
+
+
 def test_changed_instructions_appear_where_they_changed() -> None:
     opening = 'You are terse.'
     record = {
