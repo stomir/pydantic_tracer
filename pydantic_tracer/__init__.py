@@ -1,4 +1,4 @@
-"""Save the whole message trace of a Pydantic AI agent run to a JSON file.
+"""Save the whole message trace of a Pydantic AI agent run to a JSON file, gzipped.
 
 Attach [`TraceLogger`][pydantic_tracer.TraceLogger] to an agent and every run leaves a file behind
 with the whole conversation the model saw: the instructions and first user prompt, the tool

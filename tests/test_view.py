@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import gzip
+import shutil
 import socket
 import subprocess
 import sys
@@ -35,13 +37,17 @@ from tests.test_trace_logger import (
 
 
 def trace_file(tmp_path: Path) -> Path:
-    """A real trace at a fixed name, so the command's arguments have something to point at."""
+    """A real trace at a fixed name, so the command's arguments have something to point at.
+
+    Copied rather than rewritten as text: the writer gzips by default, and the name says `.json`,
+    so this is also the case where the extension lies and the reader has to read the bytes.
+    """
     tracer = tracer_for(tmp_path)
     agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
     written = tracer.last_path
     assert written is not None, 'the run wrote no trace'
     path = tmp_path / 'trace.json'
-    path.write_text(written.read_text(encoding='utf-8'), encoding='utf-8')
+    shutil.copy(written, path)
     return path
 
 
@@ -274,6 +280,20 @@ def test_a_bare_message_history_renders_too() -> None:
     assert 'chip">finished' not in document  # and there is no run to have finished
 
 
+def test_a_gzipped_trace_is_read_from_its_own_bytes(tmp_path: Path) -> None:
+    """A gzipped trace opens under the name the writer gave it: `.json.gz`, as the default says."""
+    tracer = tracer_for(tmp_path)
+    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
+    written = tracer.last_path
+    assert written is not None and written.name.endswith('.json.gz')
+    page = tmp_path / 'out' / 'view.html'
+
+    code = main([str(written), '--no-browser', '--timeout', '0.05', '--linger', '0', '--html-file', str(page)])
+
+    assert code == 1  # nobody came for the page, so it was written out instead
+    assert 'who am I?' in page.read_text(encoding='utf-8')
+
+
 def test_the_server_hands_the_page_over_once_and_can_then_be_stopped() -> None:
     document = render_html({'run': {'status': 'ok', 'prompt': 'who am I?'}, 'messages': []})
     server = PageServer(document)
@@ -343,6 +363,19 @@ def test_a_trace_that_cannot_be_read_exits_two(tmp_path: Path, capsys: pytest.Ca
     assert main([str(tmp_path / 'nope.json'), '--no-browser']) == 2
     assert main([str(broken), '--no-browser']) == 2
     assert 'could not read' in capsys.readouterr().err
+
+
+def test_a_garbled_gzip_trace_exits_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A trace whose gzip layer itself is broken fails the same way, before the JSON is reached."""
+    whole = gzip.compress(b'{"messages": [{"kind": "response", "parts": []}]}')
+    corrupt = tmp_path / 'corrupt.json.gz'
+    corrupt.write_bytes(whole[: len(whole) // 2] + b'garbage' + whole[len(whole) // 2 :])
+    truncated = tmp_path / 'truncated.json.gz'
+    truncated.write_bytes(whole[:20])
+
+    assert main([str(corrupt), '--no-browser']) == 2
+    assert main([str(truncated), '--no-browser']) == 2
+    assert capsys.readouterr().err.count('could not read') == 2
 
 
 def test_a_port_that_is_taken_says_so(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

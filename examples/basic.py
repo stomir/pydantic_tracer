@@ -8,6 +8,7 @@ agent a model ID like `'openai:gpt-5'` and change nothing else.
 
 from __future__ import annotations
 
+import gzip
 import json
 from pathlib import Path
 from typing import Any
@@ -64,9 +65,11 @@ path = tracer.last_path
 assert path is not None
 
 print(f'output:   {result.output}')
-print(f'trace:    {path}\n')
+with gzip.open(path) as handle:  # reads a gzipped trace, and a plain one just as well
+    text = handle.read().decode('utf-8')
+print(f'trace:    {path}  ({path.stat().st_size:,} bytes on disk, {len(text.encode()):,} of JSON)\n')
 
-trace = json.loads(path.read_text(encoding='utf-8'))
+trace = json.loads(text)
 run = trace['run']
 print(f'status:   {run["status"]} in {run["duration_seconds"]} s over {run["model_request_count"]} model requests')
 print(f'tokens:   {trace["usage"]["input_tokens"]} in, {trace["usage"]["output_tokens"]} out')

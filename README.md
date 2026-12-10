@@ -1,7 +1,7 @@
 # pydantic-tracer
 
 Attach a logger to a [Pydantic AI](https://pydantic.dev/docs/ai/) agent; after each run it saves one
-JSON file with the whole conversation the model saw.
+gzipped JSON file with the whole conversation the model saw.
 
 ```python
 from pydantic_ai import Agent
@@ -13,14 +13,15 @@ agent = Agent(
     capabilities=[TraceLogger('traces')],
 )
 result = agent.run_sync('What is 2 + 2?')
-# -> traces/agent-0198c5e0-….json   (an unnamed agent traces as "agent"; give it a name and it uses that)
+# -> traces/agent-0198c5e0-….json.gz   (an unnamed agent traces as "agent"; give it a name and it uses that)
 ```
 
 The file holds the instructions and first user prompt, every tool definition with its description
 and parameter schema, the model's text and reasoning parts, each tool call with its arguments and
 duration, per-request token usage, the final output, and the full message history in Pydantic AI's
 canonical format. Runs that fail or are cancelled are traced too, with the exception and its
-traceback. `python -m pydantic_tracer` turns any one of those files into a page you can read.
+traceback. The file is gzipped — `TraceLogger(compress=False)` keeps it plain text — and
+`python -m pydantic_tracer` turns any one of those files into a page you can read, compressed or not.
 
 ## Install
 
@@ -54,7 +55,7 @@ python examples/basic.py
 ### Viewing a trace
 
 ```bash
-python -m pydantic_tracer traces/support-01a1fe40-….json
+python -m pydantic_tracer traces/support-01a1fe40-….json.gz
 ```
 
 That turns one trace into one self-contained HTML page: a feed of everything that happened, in the
@@ -85,7 +86,7 @@ Nothing fetched the page — no browser, `--no-browser` — and the page is writ
 
 ### What goes in the file
 
-A record is one line of JSON, shown here indented and annotated.
+A record is one line of JSON, gzipped into the file it lands in, shown here indented and annotated.
 
 ```jsonc
 {
@@ -175,11 +176,18 @@ record keeps every token count `RunUsage` has — under Pydantic AI's own field 
 | Option | Default | What it does |
 | --- | --- | --- |
 | `dir` | `pydantic_traces` | Directory to write into, created if missing. |
-| `file_name` | `{agent}-{run_id}.json` | Template over `{agent}`, `{run_id}`, `{conversation_id}`, `{model}`, `{status}`, `{utc}`, `{sequence}`. A `/` in it makes subdirectories. |
+| `file_name` | `{agent}-{run_id}.json.gz` | Template over `{agent}`, `{run_id}`, `{conversation_id}`, `{model}`, `{status}`, `{utc}`, `{sequence}`. A `/` in it makes subdirectories. |
+| `compress` | `True` | Gzip the file. `False` leaves the plain JSON line, for reading, grepping or diffing it as it is. The extension is the template's business either way: the writer compresses what you ask it to, and a reader tells by the bytes rather than the name. |
 | `id`, `description`, `defer_loading` | `None`, `None`, `False` | The ordinary capability options. |
 
 ## Details
 
+- **Files are gzipped by default.** A run's history says the same things over and over, so
+  compression is nearly free size — this repo's example run writes 6.4 KB of JSON as 1.4 KB, and it
+  does more the longer a run gets. `zcat`, `zless` and `gzip -d` read it, and `jq` after a pipe; the
+  viewer tells a compressed file by its first two bytes, so it opens either kind, and the gzip header
+  carries no timestamp, so the same record writes the same bytes. Only trace files are compressed:
+  the page the viewer writes is plain HTML.
 - **Files are atomic.** A trace lands through a temporary file and a rename, so a reader never sees
   half a file, and mode `0600` because prompts and tool output carry whatever the user typed.
 - **Nothing raises into the run.** If a trace cannot be built or written, it is reported on the

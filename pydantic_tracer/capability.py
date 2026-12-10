@@ -126,13 +126,14 @@ class _RunCapture:
 
 @dataclass(init=False)
 class TraceLogger(AbstractCapability[object]):
-    """Capability that records a run as it happens and saves it once the run ends.
+    """Capability that records a run as it happens and saves it once the run ends, gzipped.
 
     Pass it in `capabilities=` and every run of that agent leaves a JSON file behind with the whole
     conversation the model saw: the instructions and first user prompt, the tool definitions with
     their descriptions and parameter schemas, the model's text and reasoning parts, each tool call
     with its arguments and how long it took, per-request token usage, the final output, and the
-    canonical Pydantic AI message history.
+    canonical Pydantic AI message history. The file is gzipped — `compress=False` keeps it plain —
+    and the viewer reads either.
 
     ```python
     from pydantic_ai import Agent
@@ -140,7 +141,7 @@ class TraceLogger(AbstractCapability[object]):
 
     agent = Agent('openai:gpt-5', instructions='You are terse.', capabilities=[TraceLogger('traces')])
     result = agent.run_sync('What is 2 + 2?')
-    # -> traces/agent-0198....json
+    # -> traces/agent-0198....json.gz
     ```
 
     The file is written even when the run fails or is cancelled, carrying `status: "error"` (or
@@ -161,6 +162,7 @@ class TraceLogger(AbstractCapability[object]):
     # Fields the dataclass machinery sees; `__init__` is written by hand below.
     dir: Path = field(default=DEFAULT_DIR)
     file_name: str = field(default=DEFAULT_FILE_NAME)
+    compress: bool = True
     _state: _TraceState | None = field(default=None, init=False, repr=False, compare=False)
 
     def __init__(
@@ -168,6 +170,7 @@ class TraceLogger(AbstractCapability[object]):
         dir: str | Path | None = None,
         *,
         file_name: str = DEFAULT_FILE_NAME,
+        compress: bool = True,
         id: str | None = None,
         description: str | None = None,
         defer_loading: bool = False,
@@ -179,6 +182,8 @@ class TraceLogger(AbstractCapability[object]):
                 under the current directory.
             file_name: File-name template, see
                 [`trace_file_name`][pydantic_tracer.trace_file_name] for the placeholders.
+            compress: Gzip the file, which is what the default `file_name` says it will be. Turn it
+                off for a file you want to read, diff or `grep` as plain text.
             id: Capability id, needed only to address this capability from within a run.
             description: Description recorded on the capability.
             defer_loading: Hide the capability's own tools and instructions until the model loads
@@ -187,6 +192,7 @@ class TraceLogger(AbstractCapability[object]):
         super().__init__()
         self.dir = DEFAULT_DIR if dir is None else Path(dir)
         self.file_name = file_name
+        self.compress = compress
         self.id: str | None = id
         self.description: str | None = description
         self.defer_loading: bool = defer_loading
@@ -532,6 +538,7 @@ class TraceLogger(AbstractCapability[object]):
                 dir=self.dir,
                 file_name=self.file_name,
                 sequence=sequence,
+                compress=self.compress,
             )
         except Exception as error:  # noqa: BLE001
             self._report(f'could not write the run trace: {error!r}')

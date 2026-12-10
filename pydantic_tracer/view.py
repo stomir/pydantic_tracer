@@ -1,18 +1,21 @@
 """One saved trace as a page you can read, run as `python -m pydantic_tracer`.
 
-    python -m pydantic_tracer traces/support-01a1fe….json
+    python -m pydantic_tracer traces/support-01a1fe….json.gz
 
 The page is one chronological feed, colour-coded by what each event is: the instructions and the
 tool list the run started with, then the reasoning, answers, tool calls and results in the order
 they actually happened, and the raw record at the end. It is one self-contained HTML document — no
 scripts, no stylesheets, no requests of its own — so it still reads after the server stops, and the
 same file can be mailed or archived. The command serves it on a free high port, opens the browser,
-waits until the browser has taken the page, then shuts the server down and exits.
+waits until the browser has taken the page, then shuts the server down and exits. A trace is gzipped
+by default, and reading one means sniffing its first two bytes: the extension is whatever the
+file-name template made it.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import itertools
 import json
 import re
@@ -20,6 +23,7 @@ import sys
 import threading
 import time
 import webbrowser
+import zlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -91,6 +95,15 @@ _BASE64 = re.compile('[A-Za-z0-9+/=]+')
 _JSON_TOKEN = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:)?|\btrue\b|\bfalse\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?')
 """One piece of pretty-printed JSON per match: a quoted token (with its colon if it is a key),
 or one bare word. Only ever applied to text `json.dumps` produced, where the shapes are known."""
+
+_GZIP_MAGIC = b'\x1f\x8b'
+"""The two bytes a gzip file starts with. The writer compresses by default, so the reader learns what
+a file is from its first two bytes rather than its extension."""
+
+_UNREADABLE = (OSError, ValueError, EOFError, zlib.error)
+"""Everything that can go wrong between a trace file and a record: the file itself, the gzip layer —
+a truncated or garbled stream, past the magic number checked above — and the JSON, whose
+`JSONDecodeError` and `UnicodeDecodeError` are both `ValueError`."""
 
 _STYLE = """
 :root {
@@ -316,7 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         record = _read_trace(trace)
-    except (OSError, json.JSONDecodeError) as error:
+    except _UNREADABLE as error:
         print(f'could not read {trace}: {error}', file=sys.stderr)
         return 2
 
@@ -358,7 +371,7 @@ def _parse_args(argv: Sequence[str] | None) -> _Args:
         prog='python -m pydantic_tracer',
         description='View one pydantic-tracer trace as a self-contained HTML page, served on a free high port.',
     )
-    _ = parser.add_argument('trace', type=Path, help='a trace file written by TraceLogger')
+    _ = parser.add_argument('trace', type=Path, help='a trace file written by TraceLogger, gzipped or plain')
     _ = parser.add_argument('-p', '--port', type=int, default=0, help='port to serve on (default: a free one)')
     _ = parser.add_argument('--host', default='127.0.0.1', help='address to bind (default: 127.0.0.1)')
     _ = parser.add_argument('-o', '--html-file', type=Path, default=None, help='also write the page to this file')
@@ -388,8 +401,15 @@ def _parse_args(argv: Sequence[str] | None) -> _Args:
 
 
 def _read_trace(path: Path) -> Mapping[str, JSONValue] | list[JSONValue]:
-    """What a trace file holds: the record, or a bare message history."""
-    loaded = cast(JSONValue, json.loads(path.read_text(encoding='utf-8')))
+    """What a trace file holds: the record, or a bare message history, gzipped or not.
+
+    The format comes from the bytes and not the name: the tracer compresses by default, and a
+    file-name template can put any extension on the result, so an extension is a hint and the
+    two-byte magic number is the fact.
+    """
+    raw = path.read_bytes()
+    text = (gzip.decompress(raw) if raw[:2] == _GZIP_MAGIC else raw).decode('utf-8')
+    loaded = cast(JSONValue, json.loads(text))
     assert isinstance(loaded, (dict, list)), f'{path} holds {type(loaded).__name__}, not a trace record'
     return loaded
 

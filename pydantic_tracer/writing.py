@@ -1,4 +1,4 @@
-"""Turning a trace record into a file on disk.
+"""Turning a trace record into a file on disk, compressed by default.
 
 :func:`write_trace` is what :class:`~pydantic_tracer.TraceLogger` calls; it is public so a record
 built some other way can be saved the same way.
@@ -6,6 +6,7 @@ built some other way can be saved the same way.
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import re
@@ -27,7 +28,10 @@ from .record import (
 __all__ = ['DEFAULT_DIR', 'DEFAULT_FILE_NAME', 'dump_trace', 'stamp_provenance', 'trace_file_name', 'write_trace']
 
 DEFAULT_DIR = Path('pydantic_traces')
-DEFAULT_FILE_NAME = '{agent}-{run_id}.json'
+
+"""The default name carries the extension because the default is gzipped; name it `'{agent}.json'` and
+the file holds gzip under a `.json` name, which is fine: a reader reads the bytes, not the extension."""
+DEFAULT_FILE_NAME = '{agent}-{run_id}.json.gz'
 
 """Characters that are safe in a file name on every platform we care about."""
 _UNSAFE = re.compile(r'[^A-Za-z0-9_.-]+')
@@ -44,6 +48,16 @@ def dump_trace(record: TraceRecord) -> str:
     """Serialize a record to one line of JSON, keeping non-ASCII text as it was written."""
     stamped = stamp_provenance(record)
     return json.dumps(stamped, separators=(',', ':'), ensure_ascii=False, default=to_jsonable)
+
+
+def _payload(record: TraceRecord, *, compress: bool) -> bytes:
+    """What goes in the file: the JSON line, gzipped unless asked otherwise.
+
+    `mtime=0` leaves the gzip header without a timestamp, so the same record writes the same bytes and
+    a trace can be compared against another copy of itself.
+    """
+    text = dump_trace(record).encode('utf-8')
+    return gzip.compress(text, mtime=0) if compress else text
 
 
 def trace_file_name(
@@ -77,21 +91,25 @@ def write_trace(
     dir: str | os.PathLike[str] = DEFAULT_DIR,
     file_name: str = DEFAULT_FILE_NAME,
     sequence: int = 1,
+    compress: bool = True,
 ) -> Path:
     """Write a record to `dir / trace_file_name(...)`, creating directories, and return the path.
+
+    The file is gzipped unless `compress` is off: a run's messages repeat themselves enough that
+    compression takes off most of the size, and a reader finds out about it from the bytes.
 
     The file lands through a temporary file in the same directory and an atomic rename, so a
     reader never sees a half-written trace. Mode `0600`, because prompts and tool output carry
     whatever the user typed into them.
     """
-    text = dump_trace(record)
+    payload = _payload(record, compress=compress)
     target = Path(dir) / trace_file_name(record, file_name, sequence=sequence)
     target.parent.mkdir(parents=True, exist_ok=True)
 
     descriptor, temporary = tempfile.mkstemp(dir=str(target.parent), prefix=f'.{target.name}.', suffix='.tmp')
     try:
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-            _ = handle.write(text)
+        with os.fdopen(descriptor, 'wb') as handle:
+            _ = handle.write(payload)
         _ = Path(temporary).chmod(0o600)
         _ = Path(temporary).replace(target)
     except BaseException:

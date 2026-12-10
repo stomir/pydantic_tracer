@@ -25,7 +25,7 @@ Conventional Commits: `<type>[(scope)][!]: <description>`, one blank line, then 
 Run from the repo root; all three are clean baselines to keep clean.
 
 ```bash
-.venv/bin/pytest                                    # 40 passed (20 tracer + 20 viewer)
+.venv/bin/pytest                                    # 45 passed (23 tracer + 22 viewer)
 .venv/bin/ruff check pydantic_tracer tests examples
 .venv/bin/basedpyright                              # package clean; baseline below
 ```
@@ -41,12 +41,12 @@ need a reason; the suite passing with the checks failing does not.
 | `pydantic_tracer/__init__.py` | The public API: `TraceLogger`, `TraceRecord`, `DEFAULT_DIR`, `DEFAULT_FILE_NAME`, `dump_trace`, `stamp_provenance`, `trace_file_name`, `write_trace`, `__version__`. Viewer names are public through `pydantic_tracer.view`, not here. |
 | `pydantic_tracer/capability.py` | `TraceLogger`, the one public class: its `@override` hooks follow a run through Pydantic AI, and `_build` assembles the record. The largest file in the package and where the record shape is decided. |
 | `pydantic_tracer/record.py` | The record's shape and its JSON conversions, no I/O: `JSONObject`/`JSONValue`, `TraceRecord`, `SCHEMA_VERSION`, `to_jsonable`, `messages_to_jsonable`, `summarize_messages`. |
-| `pydantic_tracer/writing.py` | Record → file: `dump_trace`, `write_trace`, `trace_file_name`, `stamp_provenance`, `DEFAULT_DIR`, `DEFAULT_FILE_NAME`. |
-| `pydantic_tracer/view.py` | The viewer: `render_html`, `main`, `PageServer`, and the display maps that give each part kind its colour and heading. |
+| `pydantic_tracer/writing.py` | Record → file, gzipped by default: `dump_trace`, `write_trace`, `trace_file_name`, `stamp_provenance`, `DEFAULT_DIR`, `DEFAULT_FILE_NAME`. |
+| `pydantic_tracer/view.py` | The viewer: `render_html`, `main`, `PageServer`, and the display maps that give each part kind its colour and heading. Reading a file is its own step, and it sniffs gzip rather than trusting the name. |
 | `pydantic_tracer/__main__.py` | Makes `view.main` the thing `-m` runs, nothing else. |
 | `pydantic_tracer/_version.py` | The version's single source; `pyproject.toml` reads it dynamically. |
-| `tests/test_trace_logger.py` | The tracer's 20 tests, and the fixtures `test_view.py` imports. |
-| `tests/test_view.py` | The viewer's 20 tests: page content, ordering, merging, escaping, exit codes. |
+| `tests/test_trace_logger.py` | The tracer's 23 tests, and the fixtures `test_view.py` imports. |
+| `tests/test_view.py` | The viewer's 22 tests: page content, ordering, merging, escaping, reading gzip, exit codes. |
 | `tests/conftest.py` | Sets `PYDANTIC_AI_NO_BANNER=1` to keep the Logfire advertisement out of test output. |
 | `tests/__init__.py` | One docstring, no code: makes `tests` a package so `test_view.py` can import `tests.test_trace_logger` by full module path instead of an implicit relative import the checker could not resolve. |
 | `examples/basic.py` | One runnable end-to-end run; treated as lintable code. |
@@ -77,6 +77,10 @@ need a reason; the suite passing with the checks failing does not.
   about instead, which is what makes a broken run's trace exist at all.
 - **A trace is one line of JSON**, written through a temp file and a rename at mode `0600`, because
   prompts and tool output carry whatever the user typed.
+- **It is gzipped by default**, so a reader learns what a file is from its first two bytes and not its
+  extension — the viewer does, `zcat` does, and `compress=False` is the plain-text escape hatch. The
+  name comes from the template, so a `.json` file can still hold gzip; `mtime=0` on the header is what
+  keeps the bytes reproducible.
 - **Nothing in a record is assumed present** — an unknown part kind falls back to its JSON, so
   rendering stays honest about evidence rather than guessing.
 - **The hyphen belongs to the distribution, the underscore to the code**: a hyphen is not legal in

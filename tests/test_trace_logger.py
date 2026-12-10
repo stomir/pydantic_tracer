@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import importlib.metadata
 import json
 import re
@@ -19,11 +20,12 @@ from pydantic_ai.messages import BinaryContent, ModelResponse, TextPart, Thinkin
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 
 import pydantic_tracer
-from pydantic_tracer import TraceLogger
+from pydantic_tracer import TraceLogger, TraceRecord, write_trace
 
 DIR = 'traces'
 AGENT_NAME = 'support'
 REASONING = 'Look the user up first.'
+GZIP_MAGIC = b'\x1f\x8b'  # what a compressed trace file starts with, which is the default
 
 CALL_TOOL = [ThinkingPart(REASONING), ToolCallPart('get_user', {'user_id': 'u1'}, tool_call_id='call-1')]
 ANSWER = [TextPart('done: alice')]
@@ -73,9 +75,15 @@ def agent_with_tool(
     return agent
 
 
+def read_trace_text(path: Path) -> str:
+    """The line of JSON a saved trace holds, whether the file is gzipped or plain."""
+    raw = path.read_bytes()
+    return (gzip.decompress(raw) if raw[:2] == GZIP_MAGIC else raw).decode('utf-8')
+
+
 def trace_of(tracer: TraceLogger) -> dict[str, Any]:
     assert tracer.last_path is not None, 'the run wrote no trace'
-    return json.loads(tracer.last_path.read_text(encoding='utf-8'))
+    return json.loads(read_trace_text(tracer.last_path))
 
 
 def parts_of(trace: dict[str, Any], part_kind: str) -> list[dict[str, Any]]:
@@ -156,7 +164,7 @@ def test_trace_file_is_named_after_the_run(tmp_path: Path) -> None:
     path = tracer.last_path
     assert path is not None
     assert path.parent == tmp_path / DIR
-    assert path.name.startswith(f'{AGENT_NAME}-') and path.name.endswith('.json')
+    assert path.name.startswith(f'{AGENT_NAME}-') and path.name.endswith('.json.gz')
     assert path.stat().st_mode & 0o777 == 0o600
 
 
@@ -300,9 +308,46 @@ def test_traces_are_one_line(tmp_path: Path) -> None:
 
     path = tracer.last_path
     assert path is not None
-    text = path.read_text(encoding='utf-8')
+    text = read_trace_text(path)
     assert '\n' not in text
     assert json.loads(text)['run']['status'] == 'ok'
+
+
+def test_traces_are_gzipped_by_default(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
+    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
+
+    path = tracer.last_path
+    assert path is not None
+    raw = path.read_bytes()
+    assert path.name == f'{AGENT_NAME}-{trace_of(tracer)["run"]["id"]}.json.gz'  # the name says what is inside
+    assert raw[:2] == GZIP_MAGIC  # ...and the bytes agree
+    assert len(raw) < len(gzip.decompress(raw))  # and the compression earns its place
+    assert json.loads(gzip.decompress(raw))['output'] == 'done: alice'
+
+
+def test_compression_can_be_turned_off(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path, file_name='plain.json', compress=False)
+    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
+
+    path = tracer.last_path
+    assert path is not None
+    text = path.read_text(encoding='utf-8')  # no gzip in the way, so `grep` and `diff` work on it
+    assert json.loads(text)['output'] == 'done: alice'
+
+    packed = write_trace(json.loads(text), dir=tmp_path, file_name='packed.json.gz')
+    assert packed.read_bytes().startswith(GZIP_MAGIC)  # the same record, the smaller file
+    assert len(packed.read_bytes()) < len(text.encode())
+
+
+def test_the_same_record_writes_the_same_bytes(tmp_path: Path) -> None:
+    """The gzip header carries no timestamp, so two copies of one record are byte-identical."""
+    record: TraceRecord = {'written_at': '2026-01-01T00:00:00Z', 'tracer_version': '0.1.0', 'messages': []}
+
+    first = write_trace(record, dir=tmp_path, file_name='first.json.gz')
+    second = write_trace(record, dir=tmp_path, file_name='second.json.gz')
+
+    assert first.read_bytes() == second.read_bytes()
 
 
 def test_base64_media_is_recorded_inline(tmp_path: Path) -> None:
@@ -325,7 +370,7 @@ def test_concurrent_runs_keep_their_own_trace(tmp_path: Path) -> None:
 
     asyncio.run(drive())
 
-    traces = [json.loads(path.read_text(encoding='utf-8')) for path in tracer.paths]
+    traces = [json.loads(read_trace_text(path)) for path in tracer.paths]
     assert len(traces) == 2
     assert sorted(trace['run']['prompt'] for trace in traces) == ['first', 'second']
     assert len({trace['run']['id'] for trace in traces}) == 2
@@ -432,7 +477,7 @@ def test_continued_run_sees_only_its_own_messages(tmp_path: Path) -> None:
     first = agent.run_sync('first question')
     agent.run_sync('second question', message_history=first.all_messages())
 
-    earlier, continued = [json.loads(path.read_text(encoding='utf-8')) for path in tracer.paths]
+    earlier, continued = [json.loads(read_trace_text(path)) for path in tracer.paths]
     assert earlier['run']['prompt'] == 'first question'
     assert continued['run']['prompt'] == 'second question'
     assert continued['run']['message_count'] == earlier['run']['message_count'] + 2
