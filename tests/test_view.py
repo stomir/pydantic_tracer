@@ -16,7 +16,9 @@ from pathlib import Path
 import pytest
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.messages import BinaryContent, ToolCallPart
-from test_trace_logger import (
+
+from pydantic_tracer.view import PageServer, main, render_html
+from tests.test_trace_logger import (
     AGENT_NAME,
     ANSWER,
     BAD_ANSWER,
@@ -30,8 +32,6 @@ from test_trace_logger import (
     trace_of,
     tracer_for,
 )
-
-from pydantic_tracer.view import PageServer, main, render_html
 
 
 def trace_file(tmp_path: Path) -> Path:

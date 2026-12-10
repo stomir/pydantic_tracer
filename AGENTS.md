@@ -31,8 +31,8 @@ Run from the repo root; all three are clean baselines to keep clean.
 ```
 
 `basedpyright` has no config and its baseline lives in tests and `examples/`: `pydantic_tracer/` is
-clean, and the rest — one pre-existing error and the warnings — are in `tests/`. New warnings in
-`pydantic_tracer/` need a reason; the suite passing with the checks failing does not.
+clean, and everything left is a warning in those two directories. New warnings in `pydantic_tracer/`
+need a reason; the suite passing with the checks failing does not.
 
 ## What is in each file
 
@@ -48,6 +48,7 @@ clean, and the rest — one pre-existing error and the warnings — are in `test
 | `tests/test_trace_logger.py` | The tracer's 20 tests, and the fixtures `test_view.py` imports. |
 | `tests/test_view.py` | The viewer's 20 tests: page content, ordering, merging, escaping, exit codes. |
 | `tests/conftest.py` | Sets `PYDANTIC_AI_NO_BANNER=1` to keep the Logfire advertisement out of test output. |
+| `tests/__init__.py` | One docstring, no code: makes `tests` a package so `test_view.py` can import `tests.test_trace_logger` by full module path instead of an implicit relative import the checker could not resolve. |
 | `examples/basic.py` | One runnable end-to-end run; treated as lintable code. |
 | `README.md` | User docs; its ```jsonc block is the documented record shape and a test asserts it. |
 | `pyproject.toml` | Metadata plus the source of style: 120 columns, single quotes, `py311`, ruff rules, pytest config. |
