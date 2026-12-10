@@ -6,8 +6,8 @@ definitions with their descriptions and parameter schemas, the model's text and 
 each tool call with its arguments and duration, per-request token usage, the final output, and the
 canonical message history.
 
-[`pydantic_tracer.view`][pydantic_tracer.view] turns one of those files into a page: the
-`pydantic-tracer-view` command serves it and opens a browser, and `render_html` is the page itself.
+[`pydantic_tracer.view`][pydantic_tracer.view] turns one of those files into a page: `python -m
+pydantic_tracer` serves it and opens a browser, and `render_html` is the page itself.
 """
 
 from ._version import __version__

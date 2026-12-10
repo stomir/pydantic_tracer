@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import contextlib
 import socket
+import subprocess
+import sys
 import threading
 import time
-import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -356,7 +357,18 @@ def test_a_port_that_is_taken_says_so(tmp_path: Path, capsys: pytest.CaptureFixt
     assert 'could not serve on' in capsys.readouterr().err
 
 
-def test_the_viewer_ships_as_a_command() -> None:
-    pyproject = Path(__file__).resolve().parents[1] / 'pyproject.toml'
-    scripts = tomllib.loads(pyproject.read_text(encoding='utf-8'))['project']['scripts']
-    assert scripts == {'pydantic-tracer-view': 'pydantic_tracer.view:main'}
+def test_the_package_runs_as_a_module(tmp_path: Path) -> None:
+    """`python -m pydantic_tracer` reaches the viewer, so the module is a real way in."""
+    trace = trace_file(tmp_path)
+    page = tmp_path / 'out' / 'view.html'
+    headless = ['--no-browser', '--timeout', '0.05', '--html-file', str(page)]
+    run = subprocess.run(
+        [sys.executable, '-m', 'pydantic_tracer', str(trace), *headless],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    assert run.returncode == 1, run.stderr  # nobody fetched the page, which is how a headless run ends
+    assert 'who am I?' in page.read_text(encoding='utf-8')

@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import traceback
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, TypedDict
+from typing import TypeAlias, TypedDict, cast
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_core import to_jsonable_python
 
 __all__ = [
+    'JSONObject',
+    'JSONValue',
     'TraceRecord',
     'error_info',
     'isoformat',
@@ -28,6 +30,14 @@ __all__ = [
 ]
 
 SCHEMA_VERSION = 1
+
+
+JSONObject: TypeAlias = Mapping[str, 'JSONValue']
+"""One JSON object, read-only: what a trace section holds once it is on its way to the file. The
+alias is a mapping rather than a dict so a reader cannot widen a value's type by writing to it."""
+
+JSONValue: TypeAlias = str | int | float | bool | Sequence['JSONValue'] | JSONObject | None
+"""Anything `json.dumps` will take, which is everything a trace field can hold."""
 
 
 class TraceRecord(TypedDict, total=False):
@@ -42,10 +52,10 @@ class TraceRecord(TypedDict, total=False):
     pydantic_ai_version: str
     written_at: str
 
-    agent: dict[str, Any]
+    agent: JSONObject
     """The agent as configured: `name`, `model_id`, `output_type`."""
 
-    run: dict[str, Any]
+    run: JSONObject
     """Run identity and outcome: `id`, `conversation_id`, `status`, `started_at`, `finished_at`,
     `duration_seconds`, `prompt`, `instructions`, `model_request_count`, `tool_call_count`,
     `message_count`, `new_message_count`."""
@@ -53,43 +63,43 @@ class TraceRecord(TypedDict, total=False):
     models: dict[str, list[str]]
     """`requested` are the model IDs the agent selected, `responded` the names it answered with."""
 
-    usage: dict[str, Any]
-    tools: list[dict[str, Any]]
+    usage: JSONObject
+    tools: list[JSONObject]
     """Every tool definition the model was offered, with its description and parameter schema."""
 
-    model_requests: list[dict[str, Any]]
-    tool_calls: list[dict[str, Any]]
+    model_requests: list[JSONObject]
+    tool_calls: list[JSONObject]
     """What the model asked to run: arguments, duration, and how it ended — `ok`, `retry`, `failed`,
     `error`, `awaiting_approval`, `deferred`, `skipped`. The call that carried a structured answer is
     not here; `output` holds that answer."""
 
-    tool_validation_errors: list[dict[str, Any]]
+    tool_validation_errors: list[JSONObject]
     """Tool calls whose arguments were rejected, with the error the model was sent back."""
 
-    output_validation_errors: list[dict[str, Any]]
+    output_validation_errors: list[JSONObject]
     """Answers the model was told to redo, with the raw output and the error it was sent back."""
 
-    messages: list[Any]
+    messages: list[JSONObject]
     """The full message history in Pydantic AI's canonical wire format: instructions, the user
     prompt, thinking parts, tool calls and tool returns, in the order they happened."""
 
     part_summary: dict[str, dict[str, int]]
-    output: Any
-    error: dict[str, Any] | None
+    output: JSONValue
+    error: JSONObject | None
 
 
-def to_jsonable(value: Any) -> Any:
+def to_jsonable(value: object) -> JSONValue:
     """Convert any value to something `json.dumps` accepts, falling back to `str`."""
-    return to_jsonable_python(value, fallback=str)
+    return cast(JSONValue, to_jsonable_python(value, fallback=str))
 
 
-def messages_to_jsonable(messages: Sequence[ModelMessage]) -> list[dict[str, Any]]:
+def messages_to_jsonable(messages: Sequence[ModelMessage]) -> list[JSONObject]:
     """Render message history as JSON-safe dicts in Pydantic AI's canonical message format."""
-    dumped = ModelMessagesTypeAdapter.dump_python(list(messages), mode='json')
+    dumped = cast('list[JSONObject]', ModelMessagesTypeAdapter.dump_python(list(messages), mode='json'))
     return [dict(item) for item in dumped]
 
 
-def summarize_messages(messages: Sequence[dict[str, Any]]) -> dict[str, dict[str, int]]:
+def summarize_messages(messages: Sequence[JSONObject]) -> dict[str, dict[str, int]]:
     """Count message parts and their content size by part kind, e.g. `{'thinking': {'count': 3, 'chars': 912}}`.
 
     The quick answer to "did the model reason, call tools, or just talk", without paging through
@@ -98,7 +108,11 @@ def summarize_messages(messages: Sequence[dict[str, Any]]) -> dict[str, dict[str
     counts: Counter[str] = Counter()
     chars: Counter[str] = Counter()
     for message in messages:
-        for part in message.get('parts') or []:
+        parts = message.get('parts')
+        if not isinstance(parts, list):
+            continue
+        for raw in parts:
+            part = raw if isinstance(raw, dict) else {}
             kind = str(part.get('part_kind', 'unknown'))
             counts[kind] += 1
             content = part.get('content')
@@ -110,15 +124,15 @@ def summarize_messages(messages: Sequence[dict[str, Any]]) -> dict[str, dict[str
     }
 
 
-def error_info(error: BaseException) -> dict[str, Any]:
+def error_info(error: BaseException) -> JSONObject:
     """An exception as JSON: type, message, traceback, and the leaves of an exception group."""
-    info: dict[str, Any] = {
+    info: dict[str, JSONValue] = {
         'type': type(error).__name__,
         'message': str(error) or repr(error),
         'traceback': ''.join(traceback.format_exception(error)),
     }
-    exceptions = getattr(error, 'exceptions', None)
-    if isinstance(exceptions, (list, tuple)) and exceptions:  # BaseExceptionGroup
+    exceptions = cast('Sequence[BaseException] | None', getattr(error, 'exceptions', None))
+    if exceptions:  # BaseExceptionGroup
         info['exceptions'] = [error_info(sub) for sub in exceptions]
     return info
 

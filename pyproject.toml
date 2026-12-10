@@ -15,14 +15,11 @@ dependencies = ["pydantic-ai>=2.71"]
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 
-[project.scripts]
-pydantic-tracer-view = "pydantic_tracer.view:main"  # serves one trace file as a page, then exits
-
 [tool.hatch.version]
-path = "src/pydantic_tracer/_version.py"
+path = "pydantic_tracer/_version.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/pydantic_tracer"]
+packages = ["pydantic_tracer"]
 
 [tool.ruff]
 line-length = 120

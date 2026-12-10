@@ -1,6 +1,6 @@
-"""`pydantic-tracer-view`: one saved trace as a page you can read.
+"""One saved trace as a page you can read, run as `python -m pydantic_tracer`.
 
-    pydantic-tracer-view traces/support-01a1fe….json
+    python -m pydantic_tracer traces/support-01a1fe….json
 
 The page is one chronological feed, colour-coded by what each event is: the instructions and the
 tool list the run started with, then the reasoning, answers, tool calls and results in the order
@@ -262,7 +262,7 @@ class PageServer:
                 """Quiet: this server exists to hand over one page, not to keep an access log."""
 
         self._server = ThreadingHTTPServer((self.host, self.port), _Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, name='pydantic-tracer-view', daemon=True)
+        self._thread = threading.Thread(target=self._server.serve_forever, name='pydantic-tracer', daemon=True)
         self._thread.start()
 
     def wait_until_fetched(self, timeout: float) -> bool:
@@ -337,7 +337,7 @@ def _write_page(path: Path, document: str) -> None:
 
 def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        prog='pydantic-tracer-view',
+        prog='python -m pydantic_tracer',
         description='View one pydantic-tracer trace as a self-contained HTML page, served on a free high port.',
     )
     parser.add_argument('trace', type=Path, help='a trace file written by TraceLogger')
@@ -1139,7 +1139,3 @@ def _stamp(value: Any) -> str:
 
 def _json(value: Any) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False, default=str)
-
-
-if __name__ == '__main__':  # pragma: no cover
-    raise SystemExit(main())

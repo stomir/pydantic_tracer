@@ -91,4 +91,4 @@ for call in trace['tool_calls']:
     print(f'  {call["tool_name"]}({call["args"]}) -> {call["status"]}: {call["result"]}')
 
 print('\nfull record keys:', ', '.join(trace))
-print(f'view it:  pydantic-tracer-view {path}')
+print(f'view it:  python -m pydantic_tracer {path}')

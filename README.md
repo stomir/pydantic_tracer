@@ -20,7 +20,7 @@ The file holds the instructions and first user prompt, every tool definition wit
 and parameter schema, the model's text and reasoning parts, each tool call with its arguments and
 duration, per-request token usage, the final output, and the full message history in Pydantic AI's
 canonical format. Runs that fail or are cancelled are traced too, with the exception and its
-traceback. `pydantic-tracer-view` turns any one of those files into a page you can read.
+traceback. `python -m pydantic_tracer` turns any one of those files into a page you can read.
 
 ## Install
 
@@ -54,7 +54,7 @@ python examples/basic.py
 ### Viewing a trace
 
 ```bash
-pydantic-tracer-view traces/support-01a1fe40-….json
+python -m pydantic_tracer traces/support-01a1fe40-….json
 ```
 
 That turns one trace into one self-contained HTML page: a feed of everything that happened, in the
@@ -205,5 +205,5 @@ record keeps every token count `RunUsage` has — under Pydantic AI's own field 
 ```bash
 uv pip install -e ".[dev]"   # or pip install -e ".[dev]"
 pytest
-ruff check src tests examples
+ruff check pydantic_tracer tests examples
 ```

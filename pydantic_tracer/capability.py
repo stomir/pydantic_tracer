@@ -8,17 +8,17 @@ import json
 import logging
 import threading
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any, ClassVar
+from typing import ClassVar, cast
 
 from pydantic import ValidationError
 from pydantic_ai import AgentRunResult
 from pydantic_ai import __version__ as PYDANTIC_AI_VERSION
-from pydantic_ai.capabilities import AbstractCapability, OutputContext, RawOutput
+from pydantic_ai.capabilities import AbstractCapability, OutputContext, RawOutput, ValidatedToolArgs
 from pydantic_ai.exceptions import (
     ApprovalRequired,
     CallDeferred,
@@ -32,10 +32,13 @@ from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, Tool
 from pydantic_ai.models import AbstractModel, ModelRequestContext
 from pydantic_ai.native_tools import AbstractNativeTool
 from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, RunContext, ToolDefinition
+from typing_extensions import override
 
 from ._version import __version__
 from .record import (
     SCHEMA_VERSION,
+    JSONObject,
+    JSONValue,
     TraceRecord,
     duration_seconds,
     error_info,
@@ -79,6 +82,23 @@ class _TraceState:
 
 
 @dataclass
+class _Attempt:
+    """One model request's record, plus the clock reading it was timed against."""
+
+    record: dict[str, JSONValue]
+    started_mono: float
+
+
+@dataclass
+class _SeenTool:
+    """A tool definition the run was offered, and the steps that offered this exact shape of it."""
+
+    definition: JSONObject
+    first_seen_step: int
+    seen_steps: list[int]
+
+
+@dataclass
 class _RunCapture:
     """Everything one run told the logger while it was going on."""
 
@@ -86,26 +106,26 @@ class _RunCapture:
     started_mono: float
     run_id: str | None = None
     conversation_id: str | None = None
-    prompt: Any = None
+    prompt: object = None
     agent_name: str | None = None
     history_view: list[ModelMessage] | None = None
 
     status: str = 'running'
-    error: dict[str, Any] | None = None
+    error: JSONObject | None = None
     finished_at: datetime | None = None
     duration_seconds: float | None = None
 
     models_requested: list[str] = field(default_factory=list)
     models_responded: list[str] = field(default_factory=list)
-    tool_defs: dict[str, dict[str, Any]] = field(default_factory=dict)
-    requests: dict[tuple[int, int], dict[str, Any]] = field(default_factory=dict)
-    tool_calls: dict[str, dict[str, Any]] = field(default_factory=dict)
-    tool_validation_errors: list[dict[str, Any]] = field(default_factory=list)
-    output_validation_errors: list[dict[str, Any]] = field(default_factory=list)
+    tool_defs: dict[str, _SeenTool] = field(default_factory=dict)
+    requests: dict[tuple[int, int], _Attempt] = field(default_factory=dict)
+    tool_calls: dict[str, dict[str, JSONValue]] = field(default_factory=dict)
+    tool_validation_errors: list[JSONObject] = field(default_factory=list)
+    output_validation_errors: list[JSONObject] = field(default_factory=list)
 
 
 @dataclass(init=False)
-class TraceLogger(AbstractCapability[Any]):
+class TraceLogger(AbstractCapability[object]):
     """Capability that records a run as it happens and saves it once the run ends.
 
     Pass it in `capabilities=` and every run of that agent leaves a JSON file behind with the whole
@@ -167,9 +187,9 @@ class TraceLogger(AbstractCapability[Any]):
         super().__init__()
         self.dir = DEFAULT_DIR if dir is None else Path(dir)
         self.file_name = file_name
-        self.id = id
-        self.description = description
-        self.defer_loading = defer_loading
+        self.id: str | None = id
+        self.description: str | None = description
+        self.defer_loading: bool = defer_loading
         self._state = _TraceState()
 
     @property
@@ -195,9 +215,12 @@ class TraceLogger(AbstractCapability[Any]):
 
     # --- Run lifecycle ---
 
-    async def wrap_run(self, ctx: RunContext[Any], *, handler: Callable[[], Any]) -> AgentRunResult[Any]:
+    @override
+    async def wrap_run(
+        self, ctx: RunContext[object], *, handler: Callable[[], Awaitable[AgentRunResult[object]]]
+    ) -> AgentRunResult[object]:
         capture = self._start(ctx)
-        result: AgentRunResult[Any] | None = None
+        result: AgentRunResult[object] | None = None
         try:
             result = await handler()
         except BaseException as error:  # a trace exists precisely because a run broke
@@ -213,7 +236,8 @@ class TraceLogger(AbstractCapability[Any]):
 
     # --- Tool definitions ---
 
-    async def prepare_tools(self, ctx: RunContext[Any], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
+    @override
+    async def prepare_tools(self, ctx: RunContext[object], tool_defs: list[ToolDefinition]) -> list[ToolDefinition]:
         capture = self._capture(ctx)
         for tool_def in tool_defs:
             self._record_tool_def(capture, _tool_def_json(tool_def), ctx.run_step)
@@ -224,81 +248,87 @@ class TraceLogger(AbstractCapability[Any]):
 
     # --- Model requests ---
 
+    @override
     async def before_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         capture = self._capture(ctx)
         params = request_context.model_request_parameters
-        record: dict[str, Any] = {
+        model_id = _model_label(request_context.model, request_context.model_id)
+        record: dict[str, JSONValue] = {
             'step': ctx.run_step,
             'attempt': request_context.attempt,
             'started_at': isoformat(utc_now()),
-            '_started_mono': monotonic(),
-            'model_id': _model_label(request_context.model, request_context.model_id),
+            'model_id': model_id,
             'streaming': request_context.streaming,
-            'thinking': params.thinking,
-            'cache': params.cache,
-            'output_mode': params.output_mode,
+            'thinking': cast('JSONValue', params.thinking),
+            'cache': cast('JSONValue', params.cache),
+            'output_mode': cast('JSONValue', params.output_mode),
             'output_object': to_jsonable(params.output_object),
             'tools': {tool.name: params.visibility_of(tool.name) for tool in params.function_tools},
             'native_tools': [native.kind for native in params.native_tools],
         }
         record.update(dict.fromkeys(_NOT_YET, None))
-        capture.requests[(ctx.run_step, request_context.attempt)] = record
-        _add_unique(capture.models_requested, record['model_id'])
+        capture.requests[(ctx.run_step, request_context.attempt)] = _Attempt(record, monotonic())
+        _add_unique(capture.models_requested, model_id)
         for native in params.native_tools:
             self._record_tool_def(capture, _native_tool_json(native), ctx.run_step)
         return request_context
 
+    @override
     async def prepare_model_request(
-        self, ctx: RunContext[Any], request_context: ModelRequestContext
+        self, ctx: RunContext[object], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Record the model actually serving this attempt, which a fallback may have changed."""
         capture = self._capture(ctx)
         key = (ctx.run_step, request_context.attempt)
-        record: dict[str, Any] | None = capture.requests.get(key)
-        if record is None:
+        attempt = capture.requests.get(key)
+        if attempt is None:
             # A second attempt at this step: `before_model_request` ran once, for the first one.
             # The request is the same one, so copy what it recorded and re-time it against the new model.
-            record = dict(capture.requests.get((ctx.run_step, 1)) or {'step': ctx.run_step})
+            previous = capture.requests.get((ctx.run_step, 1))
+            record: dict[str, JSONValue] = dict(previous.record) if previous is not None else {'step': ctx.run_step}
             record['attempt'] = request_context.attempt
             record['started_at'] = isoformat(utc_now())
-            record['_started_mono'] = monotonic()
             record.update(dict.fromkeys(_NOT_YET, None))
-            capture.requests[key] = record
+            attempt = _Attempt(record, monotonic())
+            capture.requests[key] = attempt
         model_id = _model_label(request_context.model, request_context.model_id)
-        record['model_id'] = model_id
+        attempt.record['model_id'] = model_id
         _add_unique(capture.models_requested, model_id)
         return request_context
 
+    @override
     async def after_model_request(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, response: ModelResponse
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, response: ModelResponse
     ) -> ModelResponse:
         capture = self._capture(ctx)
-        record = capture.requests.get((ctx.run_step, request_context.attempt))
-        if record is not None:
-            record['finished_at'] = isoformat(utc_now())
-            record['duration_seconds'] = duration_seconds(record['_started_mono'], monotonic())
-            record['response_model_name'] = response.model_name
-            record['usage'] = to_jsonable(response.usage)
-            record['response_parts'] = [_response_part(part) for part in response.parts]
+        attempt = capture.requests.get((ctx.run_step, request_context.attempt))
+        if attempt is not None:
+            attempt.record['finished_at'] = isoformat(utc_now())
+            attempt.record['duration_seconds'] = duration_seconds(attempt.started_mono, monotonic())
+            attempt.record['response_model_name'] = response.model_name
+            attempt.record['usage'] = to_jsonable(response.usage)
+            attempt.record['response_parts'] = [_response_part(part) for part in response.parts]
         _add_unique(capture.models_responded, response.model_name)
         return response
 
+    @override
     async def on_model_request_error(
-        self, ctx: RunContext[Any], *, request_context: ModelRequestContext, error: Exception
+        self, ctx: RunContext[object], *, request_context: ModelRequestContext, error: Exception
     ) -> ModelResponse:
-        record = self._capture(ctx).requests.get((ctx.run_step, request_context.attempt))
-        if record is not None:
-            record['finished_at'] = isoformat(utc_now())
-            record['duration_seconds'] = duration_seconds(record['_started_mono'], monotonic())
-            record['error'] = error_info(error)
+        attempt = self._capture(ctx).requests.get((ctx.run_step, request_context.attempt))
+        if attempt is not None:
+            attempt.record['finished_at'] = isoformat(utc_now())
+            attempt.record['duration_seconds'] = duration_seconds(attempt.started_mono, monotonic())
+            attempt.record['error'] = error_info(error)
         raise error
 
     # --- Tool calls ---
 
+    @override
     async def handle_deferred_tool_calls(
-        self, ctx: RunContext[Any], *, requests: DeferredToolRequests
+        self, ctx: RunContext[object], *, requests: DeferredToolRequests
     ) -> DeferredToolResults | None:
         """Record the calls this run parked rather than ran, then leave them where they were.
 
@@ -313,15 +343,16 @@ class TraceLogger(AbstractCapability[Any]):
             self._park(capture, ctx, part, 'deferred', requests.validated_args)
         return None
 
+    @override
     async def wrap_tool_execute(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[object],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
-        args: dict[str, Any],
-        handler: Callable[[dict[str, Any]], Any],
-    ) -> Any:
+        args: ValidatedToolArgs,
+        handler: Callable[[ValidatedToolArgs], Awaitable[JSONValue]],
+    ) -> JSONValue:
         started_mono = monotonic()
         entry = self._tool_call_entry(ctx, call, tool_def, args)
         try:
@@ -339,15 +370,16 @@ class TraceLogger(AbstractCapability[Any]):
             capture.tool_calls[_tool_call_key(ctx.run_step, tool_def.name, call.tool_call_id)] = entry
         return result
 
+    @override
     async def on_tool_validate_error(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[object],
         *,
         call: ToolCallPart,
         tool_def: ToolDefinition,
-        args: str | dict[str, Any],
+        args: str | dict[str, JSONValue],
         error: Exception,
-    ) -> dict[str, Any]:
+    ) -> dict[str, JSONValue]:
         self._capture(ctx).tool_validation_errors.append(
             {
                 'step': ctx.run_step,
@@ -359,14 +391,15 @@ class TraceLogger(AbstractCapability[Any]):
         )
         raise error
 
+    @override
     async def on_output_validate_error(
         self,
-        ctx: RunContext[Any],
+        ctx: RunContext[object],
         *,
         output_context: OutputContext,
         output: RawOutput,
         error: ValidationError | ModelRetry,
-    ) -> Any:
+    ) -> object:
         """Record an answer the model was told to redo, which leaves no tool call behind.
 
         A rejected final answer goes back to the model as a retry prompt, and the output pipeline
@@ -389,7 +422,7 @@ class TraceLogger(AbstractCapability[Any]):
 
     # --- Recording ---
 
-    def _start(self, ctx: RunContext[Any]) -> _RunCapture:
+    def _start(self, ctx: RunContext[object]) -> _RunCapture:
         """Open the capture for the run `wrap_run` is wrapping, replacing any stale one for its id."""
         capture = _RunCapture(
             started_at=utc_now(),
@@ -408,7 +441,7 @@ class TraceLogger(AbstractCapability[Any]):
                 state.runs.pop(stale, None)
         return capture
 
-    def _capture(self, ctx: RunContext[Any]) -> _RunCapture:
+    def _capture(self, ctx: RunContext[object]) -> _RunCapture:
         """The capture for this run, opened on demand for a hook that fired outside `wrap_run`.
 
         Each call refreshes the capture's handle on the run's history. The hook's `ctx` holds the
@@ -429,10 +462,10 @@ class TraceLogger(AbstractCapability[Any]):
     def _park(
         self,
         capture: _RunCapture,
-        ctx: RunContext[Any],
+        ctx: RunContext[object],
         call: ToolCallPart,
         status: str,
-        validated_args: dict[str, dict[str, Any]],
+        validated_args: dict[str, ValidatedToolArgs],
     ) -> None:
         """Note a call that is waiting on something outside the agent, with the arguments its tool will get."""
         call_id = call.tool_call_id
@@ -450,8 +483,8 @@ class TraceLogger(AbstractCapability[Any]):
         }
 
     def _tool_call_entry(
-        self, ctx: RunContext[Any], call: ToolCallPart, tool_def: ToolDefinition, args: Any
-    ) -> dict[str, Any]:
+        self, ctx: RunContext[object], call: ToolCallPart, tool_def: ToolDefinition, args: object
+    ) -> dict[str, JSONValue]:
         """One tool call as it begins: who was asked, with what, and when."""
         return {
             'step': ctx.run_step,
@@ -464,16 +497,16 @@ class TraceLogger(AbstractCapability[Any]):
             'error': None,
         }
 
-    def _record_tool_def(self, capture: _RunCapture, definition: dict[str, Any], step: int) -> None:
+    def _record_tool_def(self, capture: _RunCapture, definition: JSONObject, step: int) -> None:
         """Add a tool definition, keyed so a definition that changed mid-run is recorded as its own entry."""
         digest = hashlib.blake2b(json.dumps(definition, sort_keys=True, default=str).encode()).hexdigest()[:16]
         existing = capture.tool_defs.get(digest)
         if existing is None:
-            capture.tool_defs[digest] = {**definition, 'first_seen_step': step, 'seen_steps': [step]}
-        elif step not in existing['seen_steps']:
-            existing['seen_steps'].append(step)
+            capture.tool_defs[digest] = _SeenTool(definition, step, [step])
+        elif step not in existing.seen_steps:
+            existing.seen_steps.append(step)
 
-    def _finish(self, capture: _RunCapture, ctx: RunContext[Any], result: AgentRunResult[Any] | None) -> None:
+    def _finish(self, capture: _RunCapture, ctx: RunContext[object], result: AgentRunResult[object] | None) -> None:
         """Build the record and get it out the door. Never raises: a trace is not worth breaking a run for."""
         capture.finished_at = utc_now()
         capture.duration_seconds = duration_seconds(capture.started_mono, monotonic())
@@ -504,7 +537,9 @@ class TraceLogger(AbstractCapability[Any]):
             state.paths.append(path)
         logger.info('saved agent run trace to %s', path)
 
-    def _build(self, capture: _RunCapture, ctx: RunContext[Any], result: AgentRunResult[Any] | None) -> TraceRecord:
+    def _build(
+        self, capture: _RunCapture, ctx: RunContext[object], result: AgentRunResult[object] | None
+    ) -> TraceRecord:
         messages = _messages(capture, ctx, result)
         messages_json = messages_to_jsonable(messages)
         responded = list(capture.models_responded)
@@ -538,9 +573,12 @@ class TraceLogger(AbstractCapability[Any]):
                 'new_message_count': _new_message_count(messages, capture.run_id),
             },
             'models': {'requested': capture.models_requested, 'responded': responded},
-            'usage': to_jsonable(getattr(result, 'usage', None) or ctx.usage),
-            'tools': list(capture.tool_defs.values()),
-            'model_requests': [_public(request) for request in capture.requests.values()],
+            'usage': cast(JSONObject, to_jsonable(getattr(result, 'usage', None) or ctx.usage)),
+            'tools': [
+                {**tool.definition, 'first_seen_step': tool.first_seen_step, 'seen_steps': tool.seen_steps}
+                for tool in capture.tool_defs.values()
+            ],
+            'model_requests': [_public(attempt.record) for attempt in capture.requests.values()],
             'tool_calls': [_public(entry) for entry in capture.tool_calls.values()],
             'tool_validation_errors': list(capture.tool_validation_errors),
             'output_validation_errors': list(capture.output_validation_errors),
@@ -559,7 +597,9 @@ class TraceLogger(AbstractCapability[Any]):
 # --- Helpers ---
 
 
-def _messages(capture: _RunCapture, ctx: RunContext[Any], result: AgentRunResult[Any] | None) -> list[ModelMessage]:
+def _messages(
+    capture: _RunCapture, ctx: RunContext[object], result: AgentRunResult[object] | None
+) -> list[ModelMessage]:
     """The fullest history the run left.
 
     A finished run's result carries the whole conversation, including what continued from before it.
@@ -579,7 +619,7 @@ def _messages(capture: _RunCapture, ctx: RunContext[Any], result: AgentRunResult
     return list(ctx.messages)
 
 
-def _run_key(ctx: RunContext[Any]) -> str:
+def _run_key(ctx: RunContext[object]) -> str:
     return ctx.run_id or ''
 
 
@@ -592,9 +632,9 @@ def _model_label(model: AbstractModel | None, selection: str | None) -> str | No
     return getattr(model, 'model_id', None) or type(model).__name__
 
 
-def _response_part(part: Any) -> dict[str, Any]:
+def _response_part(part: object) -> dict[str, JSONValue]:
     """What one part of a model response was, sized rather than spelled out: the content is in `messages`."""
-    summary: dict[str, Any] = {'kind': getattr(part, 'part_kind', 'unknown')}
+    summary: dict[str, JSONValue] = {'kind': getattr(part, 'part_kind', 'unknown')}
     content = getattr(part, 'content', None)
     if isinstance(content, str):
         summary['chars'] = len(content)
@@ -604,12 +644,12 @@ def _response_part(part: Any) -> dict[str, Any]:
     return summary
 
 
-def _tool_def_json(tool_def: ToolDefinition) -> dict[str, Any]:
+def _tool_def_json(tool_def: ToolDefinition) -> dict[str, JSONValue]:
     """A tool definition as JSON, with the fields a reader wants first and the trivia that adds nothing dropped."""
     dumped = to_jsonable(tool_def)
     if not isinstance(dumped, dict):
         return {'name': tool_def.name, 'kind': tool_def.kind, 'description': None, 'detail': dumped}
-    ordered: dict[str, Any] = {
+    ordered: dict[str, JSONValue] = {
         'name': dumped.get('name', tool_def.name),
         'description': dumped.get('description'),
         'kind': dumped.get('kind', tool_def.kind),
@@ -618,10 +658,14 @@ def _tool_def_json(tool_def: ToolDefinition) -> dict[str, Any]:
     return ordered
 
 
-def _native_tool_json(tool: AbstractNativeTool) -> dict[str, Any]:
+def _native_tool_json(tool: AbstractNativeTool) -> dict[str, JSONValue]:
     """A provider-native tool: which one it is, and the settings that narrow what it may do."""
-    settings = {key: to_jsonable(value) for key, value in vars(tool).items() if not key.startswith('_')}
-    record: dict[str, Any] = {
+    settings: dict[str, JSONValue] = {
+        key: to_jsonable(value)
+        for key, value in cast('dict[str, object]', vars(tool)).items()
+        if not key.startswith('_')
+    }
+    record: dict[str, JSONValue] = {
         'name': tool.kind,
         'description': f'native {tool.kind} tool',
         'kind': 'native',
@@ -645,7 +689,7 @@ def _tool_call_key(step: int, tool_name: str | None, tool_call_id: str | None) -
     return tool_call_id or f'{tool_name}@{step}'
 
 
-def _parked_tool_kind(capture: _RunCapture, call: ToolCallPart) -> Any:
+def _parked_tool_kind(capture: _RunCapture, call: ToolCallPart) -> JSONValue | None:
     """What kind of tool a parked call aimed at.
 
     A deferred call part carries no kind of its own, so it comes from the definition the run was
@@ -654,13 +698,13 @@ def _parked_tool_kind(capture: _RunCapture, call: ToolCallPart) -> Any:
     """
     if call.tool_kind:
         return call.tool_kind
-    for definition in capture.tool_defs.values():
-        if definition.get('name') == call.tool_name:
-            return definition.get('kind')
+    for seen in capture.tool_defs.values():
+        if seen.definition.get('name') == call.tool_name:
+            return seen.definition.get('kind')
     return None
 
 
-def _public(record: dict[str, Any]) -> dict[str, Any]:
+def _public(record: dict[str, JSONValue]) -> dict[str, JSONValue]:
     """Drop the underscore-prefixed scratch fields a record carried between hooks."""
     return {key: value for key, value in record.items() if not key.startswith('_')}
 
@@ -689,7 +733,7 @@ def _instructions_of(messages: Sequence[ModelMessage], run_id: str | None) -> st
     return fallback
 
 
-def _prompt_of(messages: Sequence[ModelMessage], run_id: str | None) -> Any:
+def _prompt_of(messages: Sequence[ModelMessage], run_id: str | None) -> JSONValue:
     """This run's first user content, for a run that was handed history instead of a prompt."""
     for message in messages:
         if not isinstance(message, ModelRequest) or (run_id is not None and message.run_id not in (run_id, None)):
@@ -708,7 +752,7 @@ def _responded_names(messages: Sequence[ModelMessage]) -> list[str]:
     return names
 
 
-def _type_name(value: Any) -> str | None:
+def _type_name(value: object) -> str | None:
     if value is None:
         return None
-    return getattr(value, '__name__', None) or to_jsonable(value)
+    return cast('str | None', getattr(value, '__name__', None) or to_jsonable(value))
