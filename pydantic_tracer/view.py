@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TypedDict
+from typing import TypedDict, cast
 
 from typing_extensions import override
 
@@ -389,7 +389,7 @@ def _parse_args(argv: Sequence[str] | None) -> _Args:
 
 def _read_trace(path: Path) -> Mapping[str, JSONValue] | list[JSONValue]:
     """What a trace file holds: the record, or a bare message history."""
-    loaded: JSONValue = json.loads(path.read_text(encoding='utf-8'))
+    loaded = cast(JSONValue, json.loads(path.read_text(encoding='utf-8')))
     assert isinstance(loaded, (dict, list)), f'{path} holds {type(loaded).__name__}, not a trace record'
     return loaded
 
@@ -1029,7 +1029,7 @@ def _unembed(value: JSONValue) -> JSONValue:
         text = value.strip()
         if text[:1] in ('{', '['):
             try:
-                parsed: JSONValue = json.loads(text)
+                parsed = cast(JSONValue, json.loads(text))
             except ValueError:
                 return value  # a broken document is itself the evidence; show it verbatim
             assert isinstance(parsed, (dict, list)), 'a document parses to an object or an array'

@@ -30,10 +30,9 @@ Run from the repo root; all three are clean baselines to keep clean.
 .venv/bin/basedpyright                              # package clean; baseline below
 ```
 
-`basedpyright` has no config and its baseline lives in tests and `examples/`: four warnings in the
-package, all of them one-per-JSON-boundary narrows that cannot be an `isinstance`, plus one
-pre-existing error and the rest in `tests/`. New warnings in `pydantic_tracer/` need a reason; the
-suite passing with the checks failing does not.
+`basedpyright` has no config and its baseline lives in tests and `examples/`: `pydantic_tracer/` is
+clean, and the rest — one pre-existing error and the warnings — are in `tests/`. New warnings in
+`pydantic_tracer/` need a reason; the suite passing with the checks failing does not.
 
 ## What is in each file
 
@@ -68,9 +67,11 @@ suite passing with the checks failing does not.
   disagrees should not be committed.
 - **The page stays self-contained**: no scripts, no stylesheets, no second request, so a
   `http://` in the rendered body fails `test_view.py`.
-- **`JSONObject`/`JSONValue` are the package's vocabulary**: JSON is narrowed once at each boundary
-  by an `assert`, and `cast` survives only at Pydantic AI's own `Any`-typed API — `view.py` imports
-  nothing from the package but those two aliases.
+- **`JSONObject`/`JSONValue` are the package's vocabulary**: every JSON boundary is a `cast` over an
+  `assert`. The producers are `Any`-typed — `to_jsonable_python`, `dump_python`, `json.loads` — and
+  annotating the local with an alias leaves `reportAny` on the assignment, so the cast is what
+  silences it; the `assert` stays underneath as the actual runtime check, since a cast is a promise
+  and an assert is one. `view.py` imports nothing from the package but those two aliases.
 - **Nothing a hook does may raise into the run**: build and write failures are logged and warned
   about instead, which is what makes a broken run's trace exist at all.
 - **A trace is one line of JSON**, written through a temp file and a rename at mode `0600`, because
