@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import warnings
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -244,7 +244,11 @@ class TraceLogger(AbstractCapability[object]):
         return tool_defs
 
     # Output tools are recorded exactly like function tools.
-    prepare_output_tools = prepare_tools
+    @override
+    async def prepare_output_tools(
+        self, ctx: RunContext[object], tool_defs: list[ToolDefinition]
+    ) -> list[ToolDefinition]:
+        return await self.prepare_tools(ctx, tool_defs)
 
     # --- Model requests ---
 
@@ -438,7 +442,7 @@ class TraceLogger(AbstractCapability[object]):
         with state.lock:
             state.runs[_run_key(ctx)] = capture
             for stale in list(state.runs)[:-_MAX_TRACKED_RUNS]:
-                state.runs.pop(stale, None)
+                _ = state.runs.pop(stale, None)
         return capture
 
     def _capture(self, ctx: RunContext[object]) -> _RunCapture:
@@ -512,7 +516,7 @@ class TraceLogger(AbstractCapability[object]):
         capture.duration_seconds = duration_seconds(capture.started_mono, monotonic())
         state = self._trace_state
         with state.lock:
-            state.runs.pop(_run_key(ctx), None)
+            _ = state.runs.pop(_run_key(ctx), None)
             sequence = state.sequence + 1
             state.sequence = sequence
 
@@ -548,6 +552,8 @@ class TraceLogger(AbstractCapability[object]):
 
         prompt = to_jsonable(capture.prompt) if capture.prompt is not None else _prompt_of(messages, capture.run_id)
         instructions = _instructions_of(messages, capture.run_id)
+        usage = to_jsonable(getattr(result, 'usage', None) or ctx.usage)
+        assert isinstance(usage, Mapping), 'a usage record is a JSON object'
         record: TraceRecord = {
             'schema_version': SCHEMA_VERSION,
             'tracer_version': __version__,
@@ -573,7 +579,7 @@ class TraceLogger(AbstractCapability[object]):
                 'new_message_count': _new_message_count(messages, capture.run_id),
             },
             'models': {'requested': capture.models_requested, 'responded': responded},
-            'usage': cast(JSONObject, to_jsonable(getattr(result, 'usage', None) or ctx.usage)),
+            'usage': usage,
             'tools': [
                 {**tool.definition, 'first_seen_step': tool.first_seen_step, 'seen_steps': tool.seen_steps}
                 for tool in capture.tool_defs.values()
@@ -755,4 +761,6 @@ def _responded_names(messages: Sequence[ModelMessage]) -> list[str]:
 def _type_name(value: object) -> str | None:
     if value is None:
         return None
-    return cast('str | None', getattr(value, '__name__', None) or to_jsonable(value))
+    name = getattr(value, '__name__', None) or to_jsonable(value)
+    assert name is None or isinstance(name, str), 'a name is what a reader can show'
+    return name

@@ -11,7 +11,7 @@ import traceback
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import TypeAlias, TypedDict, cast
+from typing import TypeAlias, TypedDict
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_core import to_jsonable_python
@@ -90,12 +90,14 @@ class TraceRecord(TypedDict, total=False):
 
 def to_jsonable(value: object) -> JSONValue:
     """Convert any value to something `json.dumps` accepts, falling back to `str`."""
-    return cast(JSONValue, to_jsonable_python(value, fallback=str))
+    converted: JSONValue = to_jsonable_python(value, fallback=str)
+    assert converted is None or isinstance(converted, (str, int, float, bool, list, dict)), 'json.dumps takes these'
+    return converted
 
 
 def messages_to_jsonable(messages: Sequence[ModelMessage]) -> list[JSONObject]:
     """Render message history as JSON-safe dicts in Pydantic AI's canonical message format."""
-    dumped = cast('list[JSONObject]', ModelMessagesTypeAdapter.dump_python(list(messages), mode='json'))
+    dumped: list[JSONObject] = ModelMessagesTypeAdapter.dump_python(list(messages), mode='json')
     return [dict(item) for item in dumped]
 
 
@@ -131,9 +133,8 @@ def error_info(error: BaseException) -> JSONObject:
         'message': str(error) or repr(error),
         'traceback': ''.join(traceback.format_exception(error)),
     }
-    exceptions = cast('Sequence[BaseException] | None', getattr(error, 'exceptions', None))
-    if exceptions:  # BaseExceptionGroup
-        info['exceptions'] = [error_info(sub) for sub in exceptions]
+    if isinstance(error, BaseExceptionGroup) and error.exceptions:
+        info['exceptions'] = [error_info(sub) for sub in error.exceptions]
     return info
 
 

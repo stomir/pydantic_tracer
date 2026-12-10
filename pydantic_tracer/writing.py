@@ -12,10 +12,17 @@ import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
 from ._version import __version__
-from .record import SCHEMA_VERSION, TraceRecord, isoformat, to_jsonable, utc_now
+from .record import (
+    SCHEMA_VERSION,
+    JSONObject,
+    JSONValue,
+    TraceRecord,
+    isoformat,
+    to_jsonable,
+    utc_now,
+)
 
 __all__ = ['DEFAULT_DIR', 'DEFAULT_FILE_NAME', 'dump_trace', 'stamp_provenance', 'trace_file_name', 'write_trace']
 
@@ -84,25 +91,29 @@ def write_trace(
     descriptor, temporary = tempfile.mkstemp(dir=str(target.parent), prefix=f'.{target.name}.', suffix='.tmp')
     try:
         with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-            handle.write(text)
-        Path(temporary).chmod(0o600)
-        Path(temporary).replace(target)
+            _ = handle.write(text)
+        _ = Path(temporary).chmod(0o600)
+        _ = Path(temporary).replace(target)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
     return target
 
 
-def stamp_provenance(record: TraceRecord) -> dict[str, Any]:
+def stamp_provenance(record: TraceRecord) -> JSONObject:
     """Fill in the fields that describe the writer rather than the run, if the caller left them out."""
-    stamped: dict[str, Any] = dict(record)
-    stamped.setdefault('schema_version', SCHEMA_VERSION)
-    stamped.setdefault('tracer_version', __version__)
-    stamped.setdefault('written_at', isoformat(utc_now()))
+    stamped: dict[str, JSONValue] = {
+        key: value
+        for key, value in record.items()
+        if isinstance(value, (str, int, float, bool, list, dict)) or value is None
+    }
+    _ = stamped.setdefault('schema_version', SCHEMA_VERSION)
+    _ = stamped.setdefault('tracer_version', __version__)
+    _ = stamped.setdefault('written_at', isoformat(utc_now()))
     return stamped
 
 
-def _safe(value: Any, *, limit: int = 80) -> str:
+def _safe(value: JSONValue, *, limit: int = 80) -> str:
     """A record value made into something safe to put in a file name."""
     cleaned = _UNSAFE.sub('_', str(value)).strip('._-') or 'unknown'
     return cleaned[:limit]

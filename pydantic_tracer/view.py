@@ -26,7 +26,11 @@ from datetime import UTC, datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
+
+from typing_extensions import override
+
+from .record import JSONObject, JSONValue
 
 __all__ = ['PageServer', 'main', 'render_html']
 
@@ -177,7 +181,7 @@ summary { cursor: pointer; font-size: 13px; color: var(--muted); }
 """
 
 
-def render_html(record: Mapping[str, Any] | list[Any]) -> str:
+def render_html(record: Mapping[str, JSONValue] | list[JSONValue]) -> str:
     """A whole HTML page for one trace record, ready to write out or serve.
 
     Nothing in the record is assumed to be there: a trace from an older or newer tracer renders with
@@ -249,7 +253,7 @@ class PageServer:
                     self.send_header('Content-Type', 'text/html; charset=utf-8')
                     self.send_header('Content-Length', str(len(body)))
                     self.end_headers()
-                    self.wfile.write(body)
+                    _ = self.wfile.write(body)
                     fetched.set()
                 elif path.startswith('/favicon'):
                     self.send_response(204)  # a browser always asks; there is nothing to give it
@@ -258,7 +262,8 @@ class PageServer:
                     self.send_response(404)
                     self.end_headers()
 
-            def log_message(self, format: str, *args: Any) -> None:
+            @override
+            def log_message(self, format: str, *args: object) -> None:
                 """Quiet: this server exists to hand over one page, not to keep an access log."""
 
         self._server = ThreadingHTTPServer((self.host, self.port), _Handler)
@@ -283,6 +288,18 @@ class PageServer:
         self._thread = None
 
 
+class _Args(TypedDict):
+    """What the parsed command line holds, field by field. `argparse` namespaces are untyped."""
+
+    trace: Path
+    port: int
+    host: str
+    html_file: Path | None
+    no_browser: bool
+    timeout: float
+    linger: float
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Show one trace file in a browser, then stop serving it.
 
@@ -295,74 +312,92 @@ def main(argv: Sequence[str] | None = None) -> int:
         the port could not be bound.
     """
     args = _parse_args(argv)
+    trace, host, port = args['trace'], args['host'], args['port']
 
     try:
-        record = _read_trace(args.trace)
+        record = _read_trace(trace)
     except (OSError, json.JSONDecodeError) as error:
-        print(f'could not read {args.trace}: {error}', file=sys.stderr)
+        print(f'could not read {trace}: {error}', file=sys.stderr)
         return 2
 
     document = render_html(record)
-    server = PageServer(document, host=args.host, port=args.port)
+    server = PageServer(document, host=host, port=port)
     try:
         server.start()
     except OSError as error:
-        print(f'could not serve on {args.host}:{args.port}: {error}', file=sys.stderr)
+        print(f'could not serve on {host}:{port}: {error}', file=sys.stderr)
         return 2
 
-    print(f'{server.url}  {args.trace}', flush=True)  # flushed: whoever reads this line scrapes the URL off it
+    print(f'{server.url}  {trace}', flush=True)  # flushed: whoever reads this line scrapes the URL off it
     try:
-        if not args.no_browser and not webbrowser.open(server.url):
+        if not args['no_browser'] and not webbrowser.open(server.url):
             print('no browser could be opened; open the URL above yourself', flush=True)
-        fetched = server.wait_until_fetched(args.timeout)
+        fetched = server.wait_until_fetched(args['timeout'])
     finally:
-        server.stop(linger=args.linger)
+        server.stop(linger=args['linger'])
 
-    saved = args.html_file
+    saved = args['html_file']
     if saved is not None:
         _write_page(saved, document)
     if fetched:
         return 0
-    print(f'nothing fetched the page within {args.timeout:g} s', flush=True)
+    print(f'nothing fetched the page within {args["timeout"]:g} s', flush=True)
     if saved is None:
-        _write_page(args.trace.with_name(f'{args.trace.stem}-view.html'), document)
+        _write_page(trace.with_name(f'{trace.stem}-view.html'), document)
     return 1
 
 
 def _write_page(path: Path, document: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(document, encoding='utf-8')
+    _ = path.write_text(document, encoding='utf-8')
     print(f'page written to {path}', flush=True)
 
 
-def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+def _parse_args(argv: Sequence[str] | None) -> _Args:
     parser = argparse.ArgumentParser(
         prog='python -m pydantic_tracer',
         description='View one pydantic-tracer trace as a self-contained HTML page, served on a free high port.',
     )
-    parser.add_argument('trace', type=Path, help='a trace file written by TraceLogger')
-    parser.add_argument('-p', '--port', type=int, default=0, help='port to serve on (default: a free one)')
-    parser.add_argument('--host', default='127.0.0.1', help='address to bind (default: 127.0.0.1)')
-    parser.add_argument('-o', '--html-file', type=Path, default=None, help='also write the page to this file')
-    parser.add_argument('--no-browser', action='store_true', help='print the URL instead of opening a browser')
-    parser.add_argument(
+    _ = parser.add_argument('trace', type=Path, help='a trace file written by TraceLogger')
+    _ = parser.add_argument('-p', '--port', type=int, default=0, help='port to serve on (default: a free one)')
+    _ = parser.add_argument('--host', default='127.0.0.1', help='address to bind (default: 127.0.0.1)')
+    _ = parser.add_argument('-o', '--html-file', type=Path, default=None, help='also write the page to this file')
+    _ = parser.add_argument('--no-browser', action='store_true', help='print the URL instead of opening a browser')
+    _ = parser.add_argument(
         '--timeout', type=float, default=20.0, metavar='S', help='seconds to wait for the browser (default: 20)'
     )
-    parser.add_argument(
+    _ = parser.add_argument(
         '--linger', type=float, default=1.0, metavar='S', help='extra seconds to serve after the page (default: 1)'
     )
-    return parser.parse_args(argv)
+    values: dict[str, object] = vars(parser.parse_args(argv))  # the namespace is untyped: check what it holds
+    trace, html_file = values['trace'], values['html_file']
+    port, host = values['port'], values['host']
+    no_browser, timeout, linger = values['no_browser'], values['timeout'], values['linger']
+    assert isinstance(trace, Path) and (html_file is None or isinstance(html_file, Path)), 'the paths I asked for'
+    assert isinstance(port, int) and isinstance(host, str), 'the port and address I asked for'
+    assert isinstance(no_browser, bool) and isinstance(timeout, float) and isinstance(linger, float), 'my own defaults'
+    return _Args(
+        trace=trace,
+        port=port,
+        host=host,
+        html_file=html_file,
+        no_browser=no_browser,
+        timeout=timeout,
+        linger=linger,
+    )
 
 
-def _read_trace(path: Path) -> Mapping[str, Any] | list[Any]:
+def _read_trace(path: Path) -> Mapping[str, JSONValue] | list[JSONValue]:
     """What a trace file holds: the record, or a bare message history."""
-    return json.loads(path.read_text(encoding='utf-8'))
+    loaded: JSONValue = json.loads(path.read_text(encoding='utf-8'))
+    assert isinstance(loaded, (dict, list)), f'{path} holds {type(loaded).__name__}, not a trace record'
+    return loaded
 
 
 # --- Page sections ---
 
 
-def _masthead(record: Mapping[str, Any], run: Mapping[str, Any]) -> str:
+def _masthead(record: JSONObject, run: JSONObject) -> str:
     agent = _mapping(record.get('agent'))
     usage = _mapping(record.get('usage'))
     status = _text(run.get('status')) or 'unknown'
@@ -393,7 +428,7 @@ def _masthead(record: Mapping[str, Any], run: Mapping[str, Any]) -> str:
 # --- The timeline ---
 
 
-def _timeline(record: Mapping[str, Any]) -> str:
+def _timeline(record: JSONObject) -> str:
     """The record as one feed of events, in the order they happened, coloured by what they are."""
     events = _gather_events(record)
     if not events:
@@ -430,7 +465,7 @@ class _Event:
     which are scaffolding: their place in the feed is the point, their contents are for close-up."""
 
 
-def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
+def _gather_events(record: JSONObject) -> list[_Event]:
     """Every event a trace describes, merged and sorted.
 
     The chronology only reads well if each answer sits where it happened, so this walks the record
@@ -445,21 +480,21 @@ def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
 
     # Execution records, returns and rejections, each keyed by the call it belongs to. The walk
     # claims them as it shows a call, so every fact is shown once, on the event that explains it.
-    entries: dict[str, Mapping[str, Any]] = {}
-    anonymous: list[Mapping[str, Any]] = []
+    entries: dict[str, JSONObject] = {}
+    anonymous: list[JSONObject] = []
     for raw_call in _list(record.get('tool_calls')):
         call = _mapping(raw_call)
         if call_id := _text(call.get('tool_call_id')):
-            entries.setdefault(call_id, call)
+            _ = entries.setdefault(call_id, call)
         else:
             anonymous.append(call)
-    returns: dict[str, Mapping[str, Any]] = {}
+    returns: dict[str, JSONObject] = {}
     for message in messages:
         for raw_part in _list(message.get('parts')):
             part = _mapping(raw_part)
             if _text(part.get('part_kind')) == 'tool-return' and (call_id := _text(part.get('tool_call_id'))):
-                returns.setdefault(call_id, part)
-    rejections: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
+                _ = returns.setdefault(call_id, part)
+    rejections: dict[str, list[tuple[str, JSONObject]]] = {}
     for key, what in (('tool_validation_errors', 'tool call'), ('output_validation_errors', 'answer')):
         for raw_item in _list(record.get(key)):
             item = _mapping(raw_item)
@@ -474,7 +509,7 @@ def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
     for request in requests:
         when = _when(request.get('started_at')) or carry
         carry = when
-        step_times.setdefault(_text(request.get('step')), when)
+        _ = step_times.setdefault(_text(request.get('step')), when)
         events.append(_request_event(request, when, next(counter)))
 
     instructions = _text(run.get('instructions')) or next(
@@ -566,7 +601,7 @@ def _gather_events(record: Mapping[str, Any]) -> list[_Event]:
     return events
 
 
-def _request_event(request: Mapping[str, Any], when: datetime | None, order: int) -> _Event:
+def _request_event(request: JSONObject, when: datetime | None, order: int) -> _Event:
     """One round trip to the inference server: what was offered to the model, and what came back."""
     visibility = _mapping(request.get('tools'))
     shown = ', '.join(f'{name}={_text(state)}' for name, state in visibility.items())
@@ -603,7 +638,7 @@ def _request_event(request: Mapping[str, Any], when: datetime | None, order: int
     )
 
 
-def _answered_event(message: Mapping[str, Any], when: datetime | None, stamp: str, order: int) -> _Event:
+def _answered_event(message: JSONObject, when: datetime | None, stamp: str, order: int) -> _Event:
     """A model's answer, for a history that carries no request records to hang the metadata on."""
     state = _text(message.get('state'))
     reason = _text(message.get('finish_reason'))
@@ -622,14 +657,14 @@ def _answered_event(message: Mapping[str, Any], when: datetime | None, stamp: st
 
 
 def _part_event(
-    part: Mapping[str, Any],
+    part: JSONObject,
     when: datetime | None,
     at: str,
     order: int,
-    entries: dict[str, Mapping[str, Any]],
-    returns: Mapping[str, Mapping[str, Any]],
+    entries: dict[str, JSONObject],
+    returns: Mapping[str, JSONObject],
     answered: set[str],
-    rejections: dict[str, list[tuple[str, Mapping[str, Any]]]],
+    rejections: dict[str, list[tuple[str, JSONObject]]],
 ) -> _Event | None:
     """One message part as a timeline event, or `None` when another event already shows it."""
     kind = _text(part.get('part_kind')) or 'part'
@@ -677,10 +712,10 @@ def _part_event(
 
 
 def _call_event(
-    part: Mapping[str, Any],
-    entry: Mapping[str, Any] | None,
-    return_part: Mapping[str, Any] | None,
-    notes: list[tuple[str, Mapping[str, Any]]],
+    part: JSONObject,
+    entry: JSONObject | None,
+    return_part: JSONObject | None,
+    notes: list[tuple[str, JSONObject]],
     when: datetime | None,
     at: str,
     order: int,
@@ -704,7 +739,7 @@ def _call_event(
             + _error_block(error)
         )
 
-    error = _mapping(entry.get('error')) if entry else {}
+    error: JSONObject = _mapping(entry.get('error')) if entry else {}
     if error and (_text(error.get('type')), _text(error.get('message'))) not in failures:
         body += _error_block(error)
 
@@ -743,7 +778,7 @@ def _call_event(
     )
 
 
-def _rejection_event(what: str, item: Mapping[str, Any], when: datetime | None, order: int) -> _Event:
+def _rejection_event(what: str, item: JSONObject, when: datetime | None, order: int) -> _Event:
     """A call or answer the model had to send again, with no call in the history to attach it to."""
     mode = _text(item.get('mode'))
     meta = (
@@ -765,7 +800,7 @@ def _rejection_event(what: str, item: Mapping[str, Any], when: datetime | None, 
     )
 
 
-def _parked_event(call_id: str, entry: Mapping[str, Any], when: datetime | None, order: int) -> _Event:
+def _parked_event(call_id: str, entry: JSONObject, when: datetime | None, order: int) -> _Event:
     """A tool call the run recorded but the history never shows: awaiting approval, deferred, or
     left out of a trimmed history."""
     body = _label('arguments', _json_block(entry.get('args')))
@@ -790,9 +825,7 @@ def _parked_event(call_id: str, entry: Mapping[str, Any], when: datetime | None,
     )
 
 
-def _opening_body(
-    record: Mapping[str, Any], run: Mapping[str, Any], messages: list[Mapping[str, Any]], instructions: str
-) -> str:
+def _opening_body(record: JSONObject, run: JSONObject, messages: list[JSONObject], instructions: str) -> str:
     """What the model was set up with before anything happened: its instructions, the tools on
     offer, and the shape its final answer had to fit."""
     body = _label('instructions', _quote(instructions))
@@ -814,7 +847,7 @@ def _opening_body(
     return body
 
 
-def _finish_event(record: Mapping[str, Any], run: Mapping[str, Any], latest: datetime | None, order: int) -> _Event:
+def _finish_event(record: JSONObject, run: JSONObject, latest: datetime | None, order: int) -> _Event:
     """How the run ended: its status, the parts the history holds, the final output, any error."""
     status = _text(run.get('status')) or 'unknown'
     summary = _mapping(record.get('part_summary'))
@@ -865,10 +898,10 @@ def _event_item(event: _Event) -> str:
     return f'<li class="ev ev-{escape(event.kind)}"{anchor}>{inner}</li>'
 
 
-def _tools_body(record: Mapping[str, Any]) -> str:
+def _tools_body(record: JSONObject) -> str:
     """The tool list, one line per tool: its name and arguments; the description, the full
     parameter schema and whatever else the definition carries sit behind the expander."""
-    blocks = []
+    blocks: list[str] = []
     for raw in _list(record.get('tools')):
         tool = _mapping(raw)
         other = _left(tool, _TOOL_KEYS)
@@ -882,19 +915,19 @@ def _tools_body(record: Mapping[str, Any]) -> str:
     return ''.join(blocks)
 
 
-def _signature(schema: Any) -> str:
+def _signature(schema: JSONValue) -> str:
     """A tool's arguments as one readable line, like `code: string, limit?: integer`. Types are
     only what the schema states flatly; anything fancier is left to the full JSON below it."""
     values = _mapping(schema)
     required = _list(values.get('required'))
-    arguments = []
+    arguments: list[str] = []
     for name, raw in _mapping(values.get('properties')).items():
         kind = _text(_mapping(raw).get('type'))
         arguments.append(f'{name}{"?" if name not in required else ""}: {kind}' if kind else name)
     return f'({", ".join(arguments)})' if arguments else '()'
 
 
-def _retry_note(retry: Mapping[str, Any]) -> str:
+def _retry_note(retry: JSONObject) -> str:
     if not retry:
         return ''
     cause = _text(retry.get('cause')) or 'unknown'
@@ -927,13 +960,13 @@ def _quote(text: str) -> str:
     return f'<blockquote>{escape(text)}</blockquote>' if text else ''
 
 
-def _content(content: Any) -> str:
+def _content(content: JSONValue) -> str:
     """Part content, whether it is text, a mix of text and media, or something structural."""
     if isinstance(content, str):
         shown = _unembed(content)
         return _json_block(shown) if shown is not content else _quote(content)
     if isinstance(content, list) and content and all(isinstance(item, (str, Mapping)) for item in content):
-        blocks = []
+        blocks: list[str] = []
         for item in content:
             if isinstance(item, str):
                 blocks.append(_quote(item))
@@ -944,13 +977,13 @@ def _content(content: Any) -> str:
             else:
                 blocks.append(_json_block(item))
         return ''.join(blocks)
-    if isinstance(content, Mapping) and content.get('type') == 'image' and isinstance(content.get('image'), Mapping):
-        image = _mapping(content['image'])
+    if isinstance(content, Mapping) and content.get('type') == 'image' and _mapping(content.get('image')):
+        image = _mapping(content.get('image'))
         return _media({'kind': 'binary', 'data': image.get('data'), 'media_type': image.get('media_type')})
     return _json_block(content)
 
 
-def _media(item: Mapping[str, Any]) -> str:
+def _media(item: JSONObject) -> str:
     """Base64 media as a note, and inline when it is media a browser can actually show."""
     data = _text(item.get('data'))
     media_type = _text(item.get('media_type')) or 'unknown type'
@@ -969,7 +1002,7 @@ def _media(item: Mapping[str, Any]) -> str:
     return _row(note) + element
 
 
-def _error_block(error: Mapping[str, Any]) -> str:
+def _error_block(error: JSONObject) -> str:
     if not error:
         return ''
     kind = _text(error.get('type')) or 'error'
@@ -979,12 +1012,12 @@ def _error_block(error: Mapping[str, Any]) -> str:
     )
 
 
-def _json_block(value: Any) -> str:
+def _json_block(value: JSONValue) -> str:
     shown = _unembed(value)
     return '' if shown is None else f'<pre>{_highlight_json(_json(shown))}</pre>'
 
 
-def _unembed(value: Any) -> Any:
+def _unembed(value: JSONValue) -> JSONValue:
     """A JSON document the record kept as a single string, read back as the document it is.
 
     Providers transport tool arguments as one-line JSON inside a string field, so a trace often
@@ -996,9 +1029,11 @@ def _unembed(value: Any) -> Any:
         text = value.strip()
         if text[:1] in ('{', '['):
             try:
-                return json.loads(text)
+                parsed: JSONValue = json.loads(text)
             except ValueError:
                 return value  # a broken document is itself the evidence; show it verbatim
+            assert isinstance(parsed, (dict, list)), 'a document parses to an object or an array'
+            return parsed
     return value
 
 
@@ -1030,7 +1065,7 @@ def _highlight_json(text: str) -> str:
     return ''.join(pieces)
 
 
-def _part_chip(part: Mapping[str, Any]) -> str:
+def _part_chip(part: JSONValue) -> str:
     part = _mapping(part)
     kind = _text(part.get('kind')) or 'part'
     if kind == 'tool-call':
@@ -1038,7 +1073,7 @@ def _part_chip(part: Mapping[str, Any]) -> str:
     return f'{kind} {_text(part.get("chars"))} chars'
 
 
-def _usage_line(usage: Any) -> str:
+def _usage_line(usage: JSONValue) -> str:
     values = _mapping(usage)
     if not values:
         return ''
@@ -1058,13 +1093,13 @@ def _label_or(value: str, otherwise: str = 'unknown') -> str:
     return _LABELS.get(value) or value or otherwise
 
 
-def _title(record: Mapping[str, Any]) -> str:
+def _title(record: JSONObject) -> str:
     name = _text(_mapping(record.get('agent')).get('name')) or 'agent'
     run_id = _text(_mapping(record.get('run')).get('id'))
     return f'{name} run {run_id}'.strip()
 
 
-def _model_of(record: Mapping[str, Any]) -> str:
+def _model_of(record: JSONObject) -> str:
     agent = _mapping(record.get('agent'))
     return _text(agent.get('model_id')) or _text(_mapping(record.get('run')).get('model_id')) or 'model unknown'
 
@@ -1072,20 +1107,20 @@ def _model_of(record: Mapping[str, Any]) -> str:
 # --- Reading JSON defensively ---
 
 
-def _mapping(value: Any) -> Mapping[str, Any]:
+def _mapping(value: JSONValue) -> JSONObject:
     return value if isinstance(value, Mapping) else {}
 
 
-def _left(value: Mapping[str, Any], shown: Iterable[str]) -> dict[str, Any]:
+def _left(value: JSONObject, shown: Iterable[str]) -> dict[str, JSONValue]:
     """The fields the viewer has no words for, minus the ones that would show nothing."""
     return {key: item for key, item in value.items() if key not in shown and item is not None}
 
 
-def _list(value: Any) -> list[Any]:
+def _list(value: JSONValue) -> list[JSONValue]:
     return value if isinstance(value, list) else []
 
 
-def _text(value: Any) -> str:
+def _text(value: JSONValue) -> str:
     """Any value as the one line of text it shows. `None` shows nothing."""
     if value is None:
         return ''
@@ -1098,7 +1133,7 @@ def _text(value: Any) -> str:
     return _json(value)
 
 
-def _count(value: Any) -> str:
+def _count(value: JSONValue) -> str:
     """A count for a reader: grouped digits, or an em dash where nothing was recorded."""
     if value is None:
         return '—'
@@ -1107,13 +1142,13 @@ def _count(value: Any) -> str:
     return _text(value)
 
 
-def _seconds(value: Any) -> str:
+def _seconds(value: JSONValue) -> str:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return _text(value)
     return f'{value:.3f} s'
 
 
-def _when(value: Any) -> datetime | None:
+def _when(value: JSONValue | datetime) -> datetime | None:
     """A timestamp as something sortable: parsed, assumed UTC when it carries no offset, and
     `None` when it is not a timestamp at all — a trace from elsewhere may hold anything."""
     if isinstance(value, datetime):
@@ -1131,11 +1166,11 @@ _EPOCH = datetime.min.replace(tzinfo=UTC)
 equals by phase and then by place in the record, which is the best chronology such a record has."""
 
 
-def _stamp(value: Any) -> str:
+def _stamp(value: JSONValue) -> str:
     """A timestamp as `2026-11-21 12:04:09`, which reads better than ISO with a T and a Z."""
     text = _text(value)
     return text[:-1].replace('T', ' ') if text.endswith('Z') and len(text) > 20 else text
 
 
-def _json(value: Any) -> str:
+def _json(value: JSONValue) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False, default=str)
