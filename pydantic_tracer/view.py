@@ -2,6 +2,9 @@
 
     python -m pydantic_tracer traces/support-01a1fe….json.gz
 
+`--md` prints the same trace as a Markdown digest to stdout instead of serving a page — what an agent
+reads, or what you pipe into `less` or a file.
+
 The page is one chronological feed, colour-coded by what each event is: the instructions and the
 tool list the run started with, then the reasoning, answers, tool calls and results in the order
 they actually happened, and the raw record at the end. It is one self-contained HTML document — no
@@ -36,7 +39,7 @@ from typing_extensions import override
 
 from .record import JSONObject, JSONValue
 
-__all__ = ['PageServer', 'main', 'render_html']
+__all__ = ['PageServer', 'main', 'render_html', 'render_markdown']
 
 _SECTIONS = (('timeline', 'Timeline'), ('setup', 'Instructions & tools'), ('raw', 'Raw record'))
 """Where the page can jump to."""
@@ -227,6 +230,217 @@ def render_html(record: Mapping[str, JSONValue] | list[JSONValue]) -> str:
     )
 
 
+_MD_CLIP = 600
+"""How much of one piece of content a digest line shows before it is clipped, with the rest counted."""
+
+_MD_KINDS = {
+    'thinking': 'reasoning',
+    'text': 'answer',
+    'user-prompt': 'user',
+    'retry-prompt': 'retry prompt',
+}
+"""The label a message part of each kind earns in the Markdown digest."""
+
+
+def render_markdown(record: Mapping[str, JSONValue] | list[JSONValue]) -> str:
+    """One trace as a Markdown digest: the agent-readable parallel to render_html's page.
+
+    Nothing in the record is assumed present: a section the trace does not carry is left out, and an
+    unknown part kind falls back to its JSON, so the digest stays honest about the evidence it holds.
+    Long content is clipped with the count of characters left out, so a large trace still fits a
+    reader's window.
+
+    Args:
+        record: the trace record, as loaded from a file. A bare message history works too.
+
+    Returns:
+        One Markdown document, plain text, making no requests of its own.
+    """
+    if isinstance(record, list):  # a bare message history, e.g. from `all_messages_json`
+        record = {'messages': record}
+    lines: list[str] = []
+    _md_header(lines, record)
+    _md_setup(lines, record)
+    _md_timeline(lines, record)
+    _md_redos(lines, record)
+    _md_result(lines, record)
+    return '\n'.join(lines).rstrip() + '\n'
+
+
+def _md_header(lines: list[str], record: JSONObject) -> None:
+    """The title and the totals a reader checks first: who ran, how it ended, what it cost."""
+    agent = _mapping(record.get('agent'))
+    run = _mapping(record.get('run'))
+    usage = _mapping(record.get('usage'))
+    name = _text(agent.get('name')) or 'agent'
+    model = _text(agent.get('model_id')) or _text(run.get('model_id')) or 'model unknown'
+    lines.append(f'# {name} · {model}')
+
+    head = [f'status **{_text(run.get("status")) or "unknown"}**']
+    if run_id := _text(run.get('id')):
+        head.append(f'run `{run_id}`')
+    if conversation := _text(run.get('conversation_id')):
+        head.append(f'conversation `{conversation}`')
+    lines.append(' · '.join(head))
+
+    stats: list[str] = []
+    if duration := _seconds(run.get('duration_seconds')):
+        stats.append(duration)
+    for key, label in (
+        ('model_request_count', 'model requests'),
+        ('tool_call_count', 'tool calls'),
+        ('message_count', 'messages'),
+    ):
+        if (value := _count(run.get(key))) != '—':
+            stats.append(f'{value} {label}')
+    tokens_in, tokens_out = _count(usage.get('input_tokens')), _count(usage.get('output_tokens'))
+    if tokens_in != '—' or tokens_out != '—':
+        stats.append(f'{tokens_in} tokens in / {tokens_out} tokens out')
+    if stats:
+        lines.append(' · '.join(stats))
+    lines.append('')
+
+
+def _md_setup(lines: list[str], record: JSONObject) -> None:
+    """What the model was set up with: its instructions and the tools on offer."""
+    if instructions := _text(_mapping(record.get('run')).get('instructions')):
+        lines += ['## Instructions', '', f'> {_clip(instructions)}', '']
+    tools = _list(record.get('tools'))
+    if tools:
+        lines += ['## Tools', '']
+        for raw in tools:
+            tool = _mapping(raw)
+            line = f'- `{_text(tool.get("name")) or "tool"}{_signature(tool.get("parameters_json_schema"))}`'
+            if description := _text(tool.get('description')):
+                line += f' — {_clip(description)}'
+            lines.append(line)
+        lines.append('')
+
+
+def _md_timeline(lines: list[str], record: JSONObject) -> None:
+    """The conversation as one feed, in order: prompts, reasoning, answers, and each tool call with
+    the result that answered it. A call and its return sit on one line, where the call happened."""
+    messages = [_mapping(message) for message in _list(record.get('messages'))]
+    entries: dict[str, JSONObject] = {}
+    for raw in _list(record.get('tool_calls')):
+        call = _mapping(raw)
+        if call_id := _text(call.get('tool_call_id')):
+            _ = entries.setdefault(call_id, call)
+    returns: dict[str, JSONObject] = {}
+    for message in messages:
+        for raw in _list(message.get('parts')):
+            part = _mapping(raw)
+            if _text(part.get('part_kind')) == 'tool-return' and (call_id := _text(part.get('tool_call_id'))):
+                _ = returns.setdefault(call_id, part)
+
+    lines += ['## Timeline', '']
+    answered: set[str] = set()
+    shown = False
+    for message in messages:
+        for raw in _list(message.get('parts')):
+            if line := _md_part(_mapping(raw), entries, returns, answered):
+                lines.append(line)
+                shown = True
+    if not shown:
+        lines.append('_nothing the digest can place in time_')
+    lines.append('')
+
+
+def _md_part(
+    part: JSONObject, entries: dict[str, JSONObject], returns: dict[str, JSONObject], answered: set[str]
+) -> str | None:
+    """One message part as one digest line, or `None` when another line already shows it."""
+    kind = _text(part.get('part_kind')) or 'part'
+    call_id = _text(part.get('tool_call_id'))
+
+    if kind == 'tool-call':
+        entry = entries.pop(call_id, None) if call_id else None
+        return_part = returns.get(call_id) if call_id else None
+        if return_part is not None:
+            _ = answered.add(call_id)
+        bits = [f'**call** `{_text(part.get("tool_name")) or "a tool"}({_md_inline(part.get("args"))})`']
+        status = _text(entry.get('status')) if entry else ''
+        if status:
+            bits.append(status)
+        duration = _seconds(entry.get('duration_seconds')) if entry else ''
+        if duration:
+            bits.append(duration)
+        line = '- ' + ' · '.join(bits)
+        if return_part is not None:
+            line += f'  → {_md_inline(return_part.get("content"))}'
+            if (outcome := _text(return_part.get('outcome'))) and outcome != 'success':
+                line += f' ({outcome})'
+        return line
+
+    if kind == 'tool-return':
+        if call_id and call_id in answered:
+            return None  # the call it answers already shows this result
+        outcome = _text(part.get('outcome'))
+        line = f'- **return** from `{_text(part.get("tool_name")) or "a tool"}`'
+        if outcome and outcome != 'success':
+            line += f' · {outcome}'
+        if content := _text(part.get('content')):
+            line += f': {_clip(content)}'
+        return line
+
+    if kind in _MD_KINDS:
+        content = _text(part.get('content'))
+        return f'- **{_MD_KINDS[kind]}** {_clip(content)}' if content else f'- **{_MD_KINDS[kind]}**'
+
+    other = _left(part, _PART_KEYS)
+    label = kind.replace('-', ' ')
+    return f'- **{label}** {_md_inline(other)}' if other else f'- **{label}**'
+
+
+def _md_redos(lines: list[str], record: JSONObject) -> None:
+    """What the model had to send again: refused tool calls and answers, with the error it was sent."""
+    items: list[str] = []
+    for key, what in (('tool_validation_errors', 'tool call'), ('output_validation_errors', 'answer')):
+        for raw in _list(record.get(key)):
+            item = _mapping(raw)
+            error = _mapping(item.get('error'))
+            name = _text(item.get('tool_name')) or 'the model'
+            kind = _text(error.get('type')) or 'error'
+            message = _clip(_text(error.get('message')))
+            items.append(f'- **{what}** `{name}` rejected — {kind}: {message}')
+    if items:
+        lines += ['## What the model had to redo', '', *items, '']
+
+
+def _md_result(lines: list[str], record: JSONObject) -> None:
+    """How the run ended: its status, the final output, any error, and what the history holds."""
+    status = _text(_mapping(record.get('run')).get('status')) or 'unknown'
+    lines += ['## Result', '', f'status **{status}**']
+    if record.get('output') is not None:
+        lines.append(f'output: {_md_inline(record.get("output"))}')
+    if error := _mapping(record.get('error')):
+        lines.append(f'error **{_text(error.get("type")) or "error"}**: {_clip(_text(error.get("message")))}')
+    if summary := _mapping(record.get('part_summary')):
+        chips = ', '.join(
+            f'{_count(_mapping(counts).get("count"))} {kind.replace("-", " ")}' for kind, counts in summary.items()
+        )
+        lines.append(f'parts: {chips}')
+    lines.append('')
+
+
+def _clip(text: str, maximum: int = _MD_CLIP) -> str:
+    """Content as one readable piece, clipped when it runs long, with the count of what was left out."""
+    if len(text) <= maximum:
+        return text
+    return f'{text[:maximum]}… (+{len(text) - maximum:,} chars)'
+
+
+def _md_inline(value: JSONValue) -> str:
+    """A value as one compact piece: a string stays the text it is, a structure becomes compact JSON.
+
+    A tool argument the provider sent as a one-line JSON string is read back as the object it holds,
+    the same unembedding the page does, so the digest shows the arguments, not their packaging.
+    """
+    if isinstance(value, str):
+        return _clip(value)
+    return _clip(json.dumps(_unembed(value), ensure_ascii=False, default=str, separators=(',', ':')))
+
+
 @dataclass
 class PageServer:
     """Serves one HTML document on a high port until something fetches it.
@@ -308,6 +522,7 @@ class _Args(TypedDict):
     port: int
     host: str
     html_file: Path | None
+    md: bool
     no_browser: bool
     timeout: float
     linger: float
@@ -332,6 +547,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _UNREADABLE as error:
         print(f'could not read {trace}: {error}', file=sys.stderr)
         return 2
+
+    if args['md']:
+        print(render_markdown(record), end='')  # already ends with a newline; stdout is the agent's channel
+        return 0
 
     document = render_html(record)
     server = PageServer(document, host=host, port=port)
@@ -375,6 +594,9 @@ def _parse_args(argv: Sequence[str] | None) -> _Args:
     _ = parser.add_argument('-p', '--port', type=int, default=0, help='port to serve on (default: a free one)')
     _ = parser.add_argument('--host', default='127.0.0.1', help='address to bind (default: 127.0.0.1)')
     _ = parser.add_argument('-o', '--html-file', type=Path, default=None, help='also write the page to this file')
+    _ = parser.add_argument(
+        '--md', action='store_true', help='print a Markdown digest to stdout instead of serving a page'
+    )
     _ = parser.add_argument('--no-browser', action='store_true', help='print the URL instead of opening a browser')
     _ = parser.add_argument(
         '--timeout', type=float, default=20.0, metavar='S', help='seconds to wait for the browser (default: 20)'
@@ -385,15 +607,18 @@ def _parse_args(argv: Sequence[str] | None) -> _Args:
     values: dict[str, object] = vars(parser.parse_args(argv))  # the namespace is untyped: check what it holds
     trace, html_file = values['trace'], values['html_file']
     port, host = values['port'], values['host']
-    no_browser, timeout, linger = values['no_browser'], values['timeout'], values['linger']
+    no_browser, timeout, linger, md = values['no_browser'], values['timeout'], values['linger'], values['md']
     assert isinstance(trace, Path) and (html_file is None or isinstance(html_file, Path)), 'the paths I asked for'
     assert isinstance(port, int) and isinstance(host, str), 'the port and address I asked for'
-    assert isinstance(no_browser, bool) and isinstance(timeout, float) and isinstance(linger, float), 'my own defaults'
+    assert isinstance(no_browser, bool) and isinstance(timeout, float) and isinstance(linger, float) and isinstance(
+        md, bool
+    ), 'my own defaults'
     return _Args(
         trace=trace,
         port=port,
         host=host,
         html_file=html_file,
+        md=md,
         no_browser=no_browser,
         timeout=timeout,
         linger=linger,

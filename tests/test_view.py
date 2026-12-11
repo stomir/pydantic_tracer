@@ -19,7 +19,7 @@ import pytest
 from pydantic_ai import Agent, DeferredToolRequests
 from pydantic_ai.messages import BinaryContent, ToolCallPart
 
-from pydantic_tracer.view import PageServer, main, render_html
+from pydantic_tracer.view import PageServer, main, render_html, render_markdown
 from tests.test_trace_logger import (
     AGENT_NAME,
     ANSWER,
@@ -278,6 +278,64 @@ def test_a_bare_message_history_renders_too() -> None:
     assert 'hello there' in document
     assert 'id="setup"' not in document  # nothing was set up: no instructions, no tools to show
     assert 'chip">finished' not in document  # and there is no run to have finished
+
+
+def test_render_markdown_shows_the_run(tmp_path: Path) -> None:
+    tracer = tracer_for(tmp_path)
+    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
+    digest = render_markdown(trace_of(tracer))
+
+    assert '# support' in digest  # the agent's name and model head the digest
+    assert 'status **ok**' in digest
+    assert 'who am I?' in digest  # the prompt
+    assert 'You are helpful.' in digest  # the instructions
+    assert 'get_user' in digest  # the tool, and the call that used it
+    assert 'alice (u1)' in digest  # the result, shown on the call that produced it
+    assert 'done: alice' in digest  # the answer
+    assert '## Tools' in digest and '## Timeline' in digest and '## Result' in digest
+
+
+def test_the_md_flag_prints_the_digest_to_stdout(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    trace = trace_file(tmp_path)
+    code = main([str(trace), '--md'])
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert '# support' in out
+    assert 'who am I?' in out
+    assert '<!doctype' not in out  # stdout holds the digest, not the page
+
+
+def test_md_on_a_trace_that_cannot_be_read_exits_two(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    broken = tmp_path / 'broken.json'
+    broken.write_text('not json at all', encoding='utf-8')
+
+    assert main([str(broken), '--md']) == 2
+    assert 'could not read' in capsys.readouterr().err
+
+
+def test_render_markdown_handles_a_bare_message_history() -> None:
+    digest = render_markdown([{'kind': 'request', 'parts': [{'part_kind': 'user-prompt', 'content': 'hello there'}]}])
+
+    assert 'hello there' in digest
+    assert 'status **unknown**' in digest  # a history has no run, so the result says so
+
+
+def test_a_long_answer_is_clipped_with_what_was_left_out() -> None:
+    record = {'messages': [{'kind': 'response', 'parts': [{'part_kind': 'text', 'content': 'x' * 1000}]}]}
+    digest = render_markdown(record)
+
+    assert '(+' in digest  # the clip counts the characters it left out
+    assert 'x' * 1000 not in digest  # the whole answer is not shown
+
+
+def test_an_unknown_part_kind_falls_back_to_its_json() -> None:
+    record = {'messages': [{'kind': 'response', 'parts': [{'part_kind': 'stream-part', 'delta': 'hello'}]}]}
+    digest = render_markdown(record)
+
+    assert 'stream part' in digest  # named for what it is called, not left anonymous
+    assert '"delta"' in digest  # the payload survives as JSON, unharmed
+    assert 'hello' in digest
 
 
 def test_a_gzipped_trace_is_read_from_its_own_bytes(tmp_path: Path) -> None:

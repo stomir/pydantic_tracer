@@ -56,6 +56,7 @@ public for anyone holding a record from somewhere other than a file.
 
 | Option | What it does |
 | --- | --- |
+| `--md` | Print a Markdown digest to stdout instead of serving a page. |
 | `-o, --html-file PATH` | Also write the page to `PATH`. |
 | `--no-browser` | Print the URL instead of opening a browser. |
 | `--port`, `--host` | Serve on a chosen port or address instead of a free one on `127.0.0.1`. |
@@ -65,6 +66,21 @@ public for anyone holding a record from somewhere other than a file.
 Nothing fetched the page — no browser, `--no-browser` — and the page is written next to the trace as
 `<trace>-view.html` and the command exits `1` rather than failing. The browser is whatever Python's
 `webbrowser` finds: `$BROWSER`, then `xdg-open`, then the rest.
+
+### Reviewing a trace as Markdown
+
+`--md` prints the same trace as a Markdown digest to stdout instead of serving a page — what an agent
+reads, or what you pipe into `less` or a file:
+
+```bash
+python -m pydantic_tracer --md traces/support-01a1fe….json.gz
+```
+
+The digest is one compact document: the run's header and totals, its instructions and the tools on
+offer, the conversation in order (each tool call with the result that answered it), anything the model
+had to redo, and how it ended. Long content is clipped with the count of characters left out, so a
+large trace still fits a reader's window. `render_markdown` is that digest, public for anyone holding
+a record from somewhere other than a file.
 
 ## What goes in the file
 

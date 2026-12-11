@@ -43,7 +43,7 @@ need a reason; the suite passing with the checks failing does not.
 | `pydantic_tracer/capability.py` | `TraceLogger`, the one public class: its `@override` hooks follow a run through Pydantic AI, and `_build` assembles the record. The largest file in the package and where the record shape is decided. |
 | `pydantic_tracer/record.py` | The record's shape and its JSON conversions, no I/O: `JSONObject`/`JSONValue`, `TraceRecord`, `SCHEMA_VERSION`, `to_jsonable`, `messages_to_jsonable`, `summarize_messages`. |
 | `pydantic_tracer/writing.py` | Record → file, gzipped by default: `dump_trace`, `write_trace`, `trace_file_name`, `stamp_provenance`, `DEFAULT_DIR`, `DEFAULT_FILE_NAME`. |
-| `pydantic_tracer/view.py` | The viewer: `render_html`, `main`, `PageServer`, and the display maps that give each part kind its colour and heading. Reading a file is its own step, and it sniffs gzip rather than trusting the name. |
+| `pydantic_tracer/view.py` | The viewer: `render_html`, `render_markdown`, `main`, `PageServer`, and the display maps that give each part kind its colour and heading. `main` serves the page, or prints a Markdown digest to stdout with `--md`. Reading a file is its own step, and it sniffs gzip rather than trusting the name. |
 | `pydantic_tracer/__main__.py` | Makes `view.main` the thing `-m` runs, nothing else. |
 | `pydantic_tracer/_version.py` | The version's single source; `pyproject.toml` reads it dynamically. |
 | `tests/test_trace_logger.py` | The tracer's tests, and the fixtures `test_view.py` imports. |
