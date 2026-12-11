@@ -5,7 +5,8 @@ pydantic_tracer <trace.json>` turns one of those files into a page.
 
 ## Commit messages
 
-Conventional Commits: `<type>[(scope)][!]: <description>`, one blank line, then the body.
+Commit only when asked to. When asked, use Conventional Commits:
+`<type>[(scope)][!]: <description>`, one blank line, then the body.
 
     feat(viewer): read tool arguments back out of the JSON string
 
@@ -25,7 +26,7 @@ Conventional Commits: `<type>[(scope)][!]: <description>`, one blank line, then 
 Run from the repo root; all three are clean baselines to keep clean.
 
 ```bash
-.venv/bin/pytest                                    # 45 passed (23 tracer + 22 viewer)
+.venv/bin/pytest
 .venv/bin/ruff check pydantic_tracer tests examples
 .venv/bin/basedpyright                              # package clean; baseline below
 ```
@@ -45,21 +46,19 @@ need a reason; the suite passing with the checks failing does not.
 | `pydantic_tracer/view.py` | The viewer: `render_html`, `main`, `PageServer`, and the display maps that give each part kind its colour and heading. Reading a file is its own step, and it sniffs gzip rather than trusting the name. |
 | `pydantic_tracer/__main__.py` | Makes `view.main` the thing `-m` runs, nothing else. |
 | `pydantic_tracer/_version.py` | The version's single source; `pyproject.toml` reads it dynamically. |
-| `tests/test_trace_logger.py` | The tracer's 23 tests, and the fixtures `test_view.py` imports. |
-| `tests/test_view.py` | The viewer's 22 tests: page content, ordering, merging, escaping, reading gzip, exit codes. |
+| `tests/test_trace_logger.py` | The tracer's tests, and the fixtures `test_view.py` imports. |
+| `tests/test_view.py` | The viewer's tests: page content, ordering, merging, escaping, reading gzip, exit codes. |
 | `tests/conftest.py` | Sets `PYDANTIC_AI_NO_BANNER=1` to keep the Logfire advertisement out of test output. |
 | `tests/__init__.py` | One docstring, no code: makes `tests` a package so `test_view.py` can import `tests.test_trace_logger` by full module path instead of an implicit relative import the checker could not resolve. |
 | `examples/basic.py` | One runnable end-to-end run; treated as lintable code. |
-| `README.md` | User docs; its ```jsonc block is the documented record shape and a test asserts it. |
+| `README.md` | User docs: what gets recorded, how to view a trace, the record's sections in prose, the options, the details. |
 | `pyproject.toml` | Metadata plus the source of style: 120 columns, single quotes, `py311`, ruff rules, pytest config. |
 | `LICENSE` | MIT. `traces/` is where example runs land; it is gitignored. |
 
 ## Things that bite
 
-- **The README sample is a contract.**
-  `test_the_readme_documents_the_keys_a_real_trace_has` parses the ```jsonc block and compares it
-  against a real trace, so changing the record's keys in `capability.py` means editing the README in
-  the same commit.
+- **The README names the record's sections in prose**, and nothing tests it, so changing the record's
+  keys in `capability.py` means editing the README in the same commit.
 - **The two test files are one pair**: `test_view.py` imports fixtures from
   `test_trace_logger.py`.
 - **The version test needs an editable install** (`pip install -e ".[dev]"`); a bare checkout runs

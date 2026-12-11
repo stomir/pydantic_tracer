@@ -6,7 +6,6 @@ import asyncio
 import gzip
 import importlib.metadata
 import json
-import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -502,13 +501,3 @@ def test_the_shipped_version_matches_the_installed_metadata() -> None:
     """`_version.py` is the single source of the version, so a build cannot ship a different one."""
     assert importlib.metadata.version('pydantic_tracer') == pydantic_tracer.__version__
 
-
-def test_the_readme_documents_the_keys_a_real_trace_has(tmp_path: Path) -> None:
-    readme = (Path(__file__).resolve().parents[1] / 'README.md').read_text(encoding='utf-8')
-    sample = readme.split('```jsonc\n')[1].split('\n```')[0]
-    documented = re.findall(r'^  "([a-z_]+)":', sample, re.MULTILINE)
-
-    tracer = tracer_for(tmp_path)
-    agent_with_tool(scripted(CALL_TOOL, ANSWER), tracer).run_sync('who am I?')
-
-    assert list(trace_of(tracer)) == documented  # the sample is a real trace's shape, not an aspiration
